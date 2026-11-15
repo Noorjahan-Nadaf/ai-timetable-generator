@@ -2963,6 +2963,66 @@ const GenerateTimetable = () => {
                                   
                                   {/* Labs */}
                                   {sub.practicalHours > 0 && (() => {
+                                    // P=1: both lab assistants are manual dropdowns (no auto-theory assignment)
+                                    if (sub.practicalHours === 1) {
+                                      const selectedAsst1Id = facultyMapping[div.name]?.[sub._id]?.lab?.[0] || null;
+                                      const asst1Options = getFacultyOptionsForSubject(div.name, sub._id, 'lab', 0);
+                                      const selectedAsst1 = asst1Options.find(opt => opt.value === selectedAsst1Id) || null;
+                                      // For Lab Asst 2: exclude the manually selected Lab Asst 1
+                                      const asst2OptionsAll = getLabAssistant2Options(div.name, sub._id);
+                                      const asst2Options = asst2OptionsAll.filter(opt => opt.value !== selectedAsst1Id);
+                                      const selectedAsst2 = asst2Options.find(opt => opt.value === facultyMapping[div.name]?.[sub._id]?.lab?.[1]) || null;
+                                      return (
+                                        <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2 border-t border-gray-100 pt-3">
+                                          {/* Lab Assistant 1 – Manual Dropdown (P=1) */}
+                                          <div>
+                                            <div className="flex items-center justify-between mb-1">
+                                              <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                                                Lab Assistant 1
+                                              </label>
+                                              <span className="text-[9px] bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded font-semibold border border-indigo-200">
+                                                Manual
+                                              </span>
+                                            </div>
+                                            <Select
+                                              options={asst1Options}
+                                              value={selectedAsst1}
+                                              onChange={(selected) => handleLabSelect(div.name, sub._id, selected ? selected.value : '', 0)}
+                                              placeholder="Select Lab Assistant 1..."
+                                              isSearchable={true}
+                                              isClearable={true}
+                                              className="text-xs"
+                                              menuPortalTarget={document.body}
+                                              styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+                                            />
+                                          </div>
+                                          {/* Lab Assistant 2 – Manual Dropdown (P=1) */}
+                                          <div>
+                                            <div className="flex items-center justify-between mb-1">
+                                              <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                                                Lab Assistant 2
+                                              </label>
+                                              <span className="text-[9px] bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded font-semibold border border-indigo-200">
+                                                Manual
+                                              </span>
+                                            </div>
+                                            <Select
+                                              options={asst2Options}
+                                              value={selectedAsst2}
+                                              onChange={(selected) => handleLabSelect(div.name, sub._id, selected ? selected.value : '', 1)}
+                                              placeholder="Select Lab Assistant 2..."
+                                              isSearchable={true}
+                                              isClearable={true}
+                                              className="text-xs"
+                                              menuPortalTarget={document.body}
+                                              styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+                                            />
+                                          </div>
+                                        </div>
+                                      );
+                                    }
+
+                                    // P≠1: existing auto-theory + experience-based behaviour
                                     const theorySub = findCorrespondingTheorySubject(sub, subjects);
                                     const assignedTheoryId = theorySub ? (facultyMapping[div.name]?.[theorySub._id]?.theory) : null;
                                     const theoryTeacher = faculties.find(f => f._id === assignedTheoryId);
@@ -3027,8 +3087,28 @@ const GenerateTimetable = () => {
                               {isEntryModeSupported(config.semester, program) && (() => {
                                 const theorySlotCount = (sub.lectureHours || 0);
                                 const hasLabSlot = (sub.practicalHours || 0) > 0;
+                                // Non-Departmental Lab: lab component belongs to a different dept than the branch being configured
+                                // (e.g. Physics Lab, Chemistry Lab, Electrical Lab for a CSE semester)
+                                const isNonDeptLab = hasLabSlot && (sub.department || '').toUpperCase() !== (config.branch || 'CSE').toUpperCase();
+                                // Principles of C Programming: identified by subject name (no Day+Time in Dynamic mode)
+                                const isPrinciplesOfCProg = (sub.subjectName || '').toLowerCase().includes('c programming') || (sub.subjectName || '').toLowerCase().includes('principles of c');
+                                const semNum = parseInt(config.semester);
                                 const showTheorySlots = theorySlotCount > 0 && (entryMode === 'static' || (program !== 'PG' && isMathematicsOrChemistryForCSE(sub)));
-                                const showLabSlot = hasLabSlot;
+                                // Lab slot visibility rules:
+                                // - Static mode: hide for Non-Departmental Labs
+                                // - Dynamic mode, UG Sem 1 & 2: show ONLY for Chem/Math labs; hide for C Programming and all other labs
+                                // - Dynamic mode, UG Sem 3–8: hide all lab slots (auto-scheduled by AI)
+                                // - Dynamic mode, PG: show all lab slots (unchanged)
+                                let showLabSlot = hasLabSlot;
+                                if (entryMode === 'static') {
+                                  showLabSlot = hasLabSlot && !isNonDeptLab;
+                                } else if (entryMode === 'dynamic' && program !== 'PG') {
+                                  if ([1, 2].includes(semNum)) {
+                                    showLabSlot = hasLabSlot && isMathematicsOrChemistryForCSE(sub) && !isPrinciplesOfCProg;
+                                  } else {
+                                    showLabSlot = false;
+                                  }
+                                }
                                 if (!showTheorySlots && !showLabSlot) return null;
                                 // Build valid 2-hour lab start times (must not cross breaks)
                                 const getLabTimeOptions = (semStart) => {
