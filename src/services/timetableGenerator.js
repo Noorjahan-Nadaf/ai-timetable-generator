@@ -224,9 +224,9 @@ class TimetableGenerator {
         }
 
         // Labs: strictly 2 continuous hours per lab session
-        if (sub.practicalHours > 0) {
+        if (sub.practicalHours > 0 || sub.subjectType === 'lab') {
           const sessionDuration = 2; // Exactly 2 continuous hours
-          const numSessions = Math.max(1, Math.ceil(sub.practicalHours / sessionDuration));
+          const numSessions = Math.max(1, Math.ceil((sub.practicalHours || 0) / sessionDuration));
           const subName = (sub.subjectName || '').toLowerCase();
           const subCode = (sub.subjectCode || '').toUpperCase();
           const isMathLab = (div.semester === 1 || div.semester === 2) && (subName.includes('mathematic') || subName.includes('math'));
@@ -242,10 +242,13 @@ class TimetableGenerator {
                 return bDivId === div._id.toString();
               });
 
-              const allowedNames = this.timetableRules?.batchConfig?.batchNames;
-              if (allowedNames && allowedNames.length > 0 && divBatches.length > 0) {
-                divBatches = divBatches.filter(b => allowedNames.includes(b.batchName));
-              }
+              divBatches.sort((a, b) => {
+                const aNumber = Number(a.batchName.toString().match(/\d+$/)?.[0]) || 0;
+                const bNumber = Number(b.batchName.toString().match(/\d+$/)?.[0]) || 0;
+                return aNumber - bNumber || a.batchName.localeCompare(b.batchName);
+              });
+              const numberOfBatches = Math.max(1, Number(sub.numberOfBatches) || divBatches.length || 1);
+              divBatches = divBatches.slice(0, numberOfBatches);
 
               if (divBatches.length > 0) {
                 divBatches.forEach(batch => {

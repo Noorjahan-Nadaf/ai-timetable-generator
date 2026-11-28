@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import TimetableGrid from '../components/TimetableGrid';
 import { useAuth } from '../context/AuthContext';
-import { FiSearch, FiPrinter, FiLayers, FiInfo, FiBook, FiCalendar } from 'react-icons/fi';
+import { FiSearch, FiPrinter, FiLayers, FiBook, FiCalendar } from 'react-icons/fi';
 
 const StudentDashboard = () => {
   const { user } = useAuth();
@@ -23,12 +23,6 @@ const StudentDashboard = () => {
     fetchTimetables();
   }, []);
 
-  useEffect(() => {
-    if (timetables.length > 0 && hasProfileData) {
-      handleSearch();
-    }
-  }, [timetables, user, hasProfileData]);
-
   const fetchTimetables = async () => {
     try {
       const res = await api.get('/timetables');
@@ -38,14 +32,14 @@ const StudentDashboard = () => {
     }
   };
 
-  const handleSearch = async () => {
+  const handleSearch = useCallback(async () => {
     if (!filters.semester) return;
     
     setLoading(true);
     try {
       const normalizeDiv = (name) => {
         if (!name) return '';
-        return name.replace(/div[\-\s]?/i, '').trim().toLowerCase();
+        return name.replace(/div[-\s]?/i, '').trim().toLowerCase();
       };
 
       const match = timetables.find(t => {
@@ -67,7 +61,13 @@ const StudentDashboard = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [filters, timetables]);
+
+  useEffect(() => {
+    if (timetables.length > 0 && hasProfileData) {
+      handleSearch();
+    }
+  }, [timetables, user, hasProfileData, handleSearch]);
 
   const getSubjectSchedule = () => {
     if (!selectedTimetable) return [];

@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { 
-  FiSettings, FiUser, FiSliders, FiLock, FiCheckCircle, 
-  FiClock, FiBook, FiSave, FiAlertCircle, FiPlus, FiTrash 
+  FiSettings, FiUser, FiSliders, FiLock,
+  FiClock, FiSave, FiAlertCircle
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
@@ -29,13 +29,6 @@ const Settings = () => {
     preferredSlots: []
   });
 
-  // Temporary Slot State
-  const [tempSlot, setTempSlot] = useState({
-    day: 'Monday',
-    startTime: '09:00',
-    endTime: '13:00'
-  });
-
   // Password State
   const [passwordForm, setPasswordForm] = useState({
     currentPassword: '',
@@ -43,13 +36,7 @@ const Settings = () => {
     confirmPassword: ''
   });
 
-  useEffect(() => {
-    if (isTeacher) {
-      fetchTeacherProfile();
-    }
-  }, [isTeacher]);
-
-  const fetchTeacherProfile = async () => {
+  const fetchTeacherProfile = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.get('/teachers');
@@ -73,7 +60,13 @@ const Settings = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [user]);
+
+  useEffect(() => {
+    if (isTeacher) {
+      fetchTeacherProfile();
+    }
+  }, [fetchTeacherProfile, isTeacher]);
 
   const handleUpdateAccount = async (e) => {
     e.preventDefault();
@@ -105,48 +98,6 @@ const Settings = () => {
     }
     toast.success('Password updated successfully (simulation)');
     setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
-  };
-
-  const addPreferredSlot = () => {
-    const { day, startTime, endTime } = tempSlot;
-    if (startTime >= endTime) {
-      toast.error('Start time must be before End time');
-      return;
-    }
-
-    setFacultyForm(prev => {
-      const newSlots = [...prev.preferredSlots];
-      const dayIndex = newSlots.findIndex(s => s.day === day);
-
-      if (dayIndex > -1) {
-        // Append slot to existing day list
-        newSlots[dayIndex].slots.push({ startTime, endTime });
-      } else {
-        // Create new day entry
-        newSlots.push({
-          day,
-          slots: [{ startTime, endTime }]
-        });
-      }
-
-      return { ...prev, preferredSlots: newSlots };
-    });
-    toast.success(`Preferred slot added for ${day}`);
-  };
-
-  const removePreferredSlot = (dayName, slotIdx) => {
-    setFacultyForm(prev => {
-      const newSlots = prev.preferredSlots.map(group => {
-        if (group.day === dayName) {
-          const updatedSlots = group.slots.filter((_, idx) => idx !== slotIdx);
-          return { ...group, slots: updatedSlots };
-        }
-        return group;
-      }).filter(group => group.slots.length > 0); // remove day group if empty
-
-      return { ...prev, preferredSlots: newSlots };
-    });
-    toast.success('Preferred slot removed');
   };
 
   return (

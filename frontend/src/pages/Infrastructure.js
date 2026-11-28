@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import { 
   FiPlus, 
@@ -65,11 +65,6 @@ const Infrastructure = () => {
     localStorage.setItem(`targetLabs_${activeProgram}`, targetLabs.toString());
   }, [targetLabs, activeProgram]);
 
-  // Initial Fetch & program switch
-  useEffect(() => {
-    fetchInfrastructure(activeProgram);
-  }, [activeProgram]);
-
   const handleProgramChange = (prog) => {
     if (prog === activeProgram) return;
     setActiveProgram(prog);
@@ -82,7 +77,7 @@ const Infrastructure = () => {
     setTargetLabs(savedLabs !== null ? parseInt(savedLabs) : defaultL);
   };
 
-  const fetchInfrastructure = async (prog = activeProgram) => {
+  const fetchInfrastructure = useCallback(async (prog = activeProgram) => {
     try {
       setLoading(true);
       const [roomsRes, labsRes, subjectsRes] = await Promise.all([
@@ -116,7 +111,12 @@ const Infrastructure = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [activeProgram]);
+
+  // Initial Fetch & program switch
+  useEffect(() => {
+    fetchInfrastructure(activeProgram);
+  }, [activeProgram, fetchInfrastructure]);
 
   // --- Auto-Provisioning Engine ---
   const handleAutoProvision = async () => {

@@ -1,5 +1,5 @@
 import React from 'react';
-import { FiAlertCircle, FiClock, FiMapPin, FiCalendar } from 'react-icons/fi';
+import { FiAlertCircle, FiMapPin, FiCalendar } from 'react-icons/fi';
 
 const Constraints = () => {
   return (

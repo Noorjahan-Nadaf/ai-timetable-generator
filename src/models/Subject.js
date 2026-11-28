@@ -16,6 +16,12 @@ const subjectSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Please add a semester'],
     },
+    program: {
+      type: String,
+      enum: ['UG', 'PG'],
+      default: 'UG',
+      index: true,
+    },
     department: {
       type: String,
       required: [true, 'Please add a department'],
@@ -35,6 +41,11 @@ const subjectSchema = new mongoose.Schema(
     practicalHours: {
       type: Number,
       default: 0,
+    },
+    numberOfBatches: {
+      type: Number,
+      min: 1,
+      default: 1,
     },
     credits: {
       type: Number,
@@ -61,12 +72,6 @@ const subjectSchema = new mongoose.Schema(
     isFullClassLab: {
       type: Boolean,
       default: false,
-    },
-    program: {
-      type: String,
-      enum: ['UG', 'PG'],
-      default: 'UG',
-      index: true,
     },
   },
   {

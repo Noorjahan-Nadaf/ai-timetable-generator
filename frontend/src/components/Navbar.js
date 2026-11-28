@@ -1,14 +1,12 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { FiLogOut, FiMenu, FiUser, FiChevronDown, FiPlus, FiGrid } from 'react-icons/fi';
+import { FiLogOut, FiMenu, FiChevronDown } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
 const Navbar = ({ toggleSidebar }) => {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const [isLoginOpen, setIsLoginOpen] = useState(false);
-  const [isRegisterOpen, setIsRegisterOpen] = useState(false);
 
   const handleLogout = async () => {
     try {

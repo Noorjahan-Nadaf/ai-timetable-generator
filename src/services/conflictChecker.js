@@ -8,7 +8,7 @@
  *  - Division overlaps
  *  - Exact 2-hour lab duration
  *  - Short-break/lunch overlap
- *  - Sem 3/4/5/6 A1/A2/A3 lab-pair distribution
+ *  - Duplicate lab-subject assignments across batches
  */
 
 class ConflictChecker {
@@ -303,19 +303,22 @@ class ConflictChecker {
   }
 
   getRoomId(session) {
-    if (!session.room) {
+    const r = session.room || session.labRoom;
+    if (!r) {
       return null;
     }
 
-    if (typeof session.room === 'object') {
+    if (typeof r === 'object') {
       return (
-        session.room._id?.toString() ||
-        session.room.id?.toString() ||
-        session.room.name
+        r._id?.toString() ||
+        r.id?.toString() ||
+        r.roomNumber ||
+        r.labName ||
+        r.name
       );
     }
 
-    return session.room.toString();
+    return r.toString();
   }
 
   getFacultyIds(session) {
@@ -850,68 +853,6 @@ class ConflictChecker {
       }
     });
 
-    // 3. Sem 3, 4, 5, 6: 3-lab rotational parallel allocation validation
-    // Find lab subjects per (semester, division)
-    const semDivLabs = {}; // key: `${semester}_${division}` -> { labSubjects: Set, batchLabs: { A1: Set, A2: Set, A3: Set } }
-
-    this.schedule.forEach((session) => {
-      if (!this.isLab(session)) return;
-
-      const semester = this.getSemester(session);
-      // Sem 1 & 2: keep existing logic unchanged
-      if (![3, 4, 5, 6].includes(semester)) return;
-
-      const subCode = this.getSubjectCode(session);
-      const subName = (session.subject?.subjectName || session.subjectName || '').toLowerCase();
-      // Skip minor projects from regular 3-lab rotation
-      if (subName.includes('minor project')) return;
-
-      const division = this.getDivisionId(session);
-      const batch = this.getBatchName(session);
-
-      if (!division || !subCode || !batch) return;
-
-      const key = `${semester}_${division}`;
-      if (!semDivLabs[key]) {
-        semDivLabs[key] = {
-          semester,
-          division,
-          labSubjects: new Set(),
-          batchLabs: { A1: new Set(), A2: new Set(), A3: new Set() }
-        };
-      }
-
-      semDivLabs[key].labSubjects.add(subCode);
-      if (semDivLabs[key].batchLabs[batch]) {
-        semDivLabs[key].batchLabs[batch].add(subCode);
-      }
-    });
-
-    Object.values(semDivLabs).forEach((entry) => {
-      const distinctLabs = Array.from(entry.labSubjects);
-      // Only enforce 3-lab rotation when exactly 3 lab subjects exist
-      if (distinctLabs.length === 3) {
-        ['A1', 'A2', 'A3'].forEach((batchName) => {
-          const completedLabs = Array.from(entry.batchLabs[batchName] || []);
-          const missing = distinctLabs.filter((l) => !completedLabs.includes(l));
-
-          if (missing.length > 0) {
-            this.conflicts.push({
-              type: 'INVALID_LAB_BATCH_ROTATION',
-              message: `Batch ${batchName} in Semester ${entry.semester} is missing rotation for lab(s): ${missing.join(', ')}`,
-              details: {
-                semester: entry.semester,
-                division: entry.division,
-                batch: batchName,
-                missingLabs: missing,
-                assignedLabs: completedLabs,
-                allLabs: distinctLabs
-              }
-            });
-          }
-        });
-      }
-    });
   }
 
   // =====================================================

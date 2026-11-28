@@ -9,6 +9,10 @@ exports.validateSubject = [
   body('subjectType')
     .isIn(['theory', 'lab', 'project', 'elective'])
     .withMessage('Invalid subject type'),
+  body('numberOfBatches')
+    .optional()
+    .isInt({ min: 1 })
+    .withMessage('Number of batches must be at least 1'),
   body('program')
     .optional()
     .isIn(['UG', 'PG'])

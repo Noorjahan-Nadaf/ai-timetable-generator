@@ -46,9 +46,25 @@ const timetableSchema = new mongoose.Schema(
           type: mongoose.Schema.Types.ObjectId,
           ref: 'Room',
         },
+        labRoom: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'Lab',
+        },
+        labAssistants: [{
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'Teacher',
+        }],
+        labFaculty: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'Teacher',
+        },
         batch: {
           type: mongoose.Schema.Types.ObjectId,
           ref: 'Batch',
+        },
+        type: {
+          type: String,
+          enum: ['theory', 'lab', 'elective'],
         },
       },
     ],

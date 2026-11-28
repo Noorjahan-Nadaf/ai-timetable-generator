@@ -80,8 +80,16 @@ class TimetableService {
           });
         }
         // Add Labs (assuming 2h labs for now)
-        if (sub.subjectType === 'lab') {
-          const divBatches = this.batches.filter(b => b.division.toString() === div._id.toString());
+        if (sub.subjectType === 'lab' || sub.practicalHours > 0) {
+          const batchCount = Math.max(1, Number(sub.numberOfBatches) || 1);
+          const divBatches = this.batches
+            .filter(b => b.division.toString() === div._id.toString())
+            .sort((a, b) => {
+              const aNumber = Number(a.batchName.toString().match(/\d+$/)?.[0]) || 0;
+              const bNumber = Number(b.batchName.toString().match(/\d+$/)?.[0]) || 0;
+              return aNumber - bNumber || a.batchName.localeCompare(b.batchName);
+            })
+            .slice(0, batchCount);
           divBatches.forEach(batch => {
             requirements.push({
               division: div,

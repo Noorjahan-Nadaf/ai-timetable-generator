@@ -13,20 +13,17 @@ class LabAllocator {
    * Requires 2 faculty members and specialized lab rooms
    */
   allocate(session, day, slots) {
-    const { subject, division, batch } = session;
-    const semNum = division?.semester || this.generator?.timetableRules?.semester || 1;
+    const { subject, batch } = session;
     const isFullClass = subject?.isFullClassLab || session.isFullClassLab || (!batch && session.type === 'lab');
     const batchConfig = this.generator?.timetableRules?.batchConfig || {};
 
     let targetFacRequired = 2;
     if (isFullClass) {
       targetFacRequired = batchConfig.fullClassFaculty || 2;
-    } else if (batchConfig.facultyPerBatch) {
-      targetFacRequired = batchConfig.facultyPerBatch;
-    } else if ([1, 2].includes(semNum)) {
+    } else if (Number(subject?.numberOfBatches) === 2) {
       targetFacRequired = 3;
     } else {
-      targetFacRequired = 2;
+      targetFacRequired = batchConfig.facultyPerBatch || 2;
     }
 
     // 1. Find suitable lab rooms

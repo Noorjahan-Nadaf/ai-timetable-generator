@@ -30,47 +30,10 @@ function getRulesForSemester(semester, program = 'UG', customStartTime = null) {
   const lunchBreakStart = is8amStart ? "12:30" : "13:30";
   const lunchBreakEnd = "14:30";
 
-  let batchConfig = {
-    numBatches: 2,
-    batchNames: ["Batch A1", "Batch A2"],
-    pairs: [["Batch A1", "Batch A2"]],
-    facultyPerBatch: 3,
+  const batchConfig = {
+    facultyPerBatch: 2,
     fullClassFaculty: 2
   };
-
-  if (program === 'PG') {
-    batchConfig = {
-      numBatches: 1,
-      batchNames: ["Batch A1"],
-      pairs: [],
-      facultyPerBatch: 2,
-      fullClassFaculty: 2
-    };
-  } else if ([3, 4, 5, 6].includes(semNum)) {
-    batchConfig = {
-      numBatches: 3,
-      batchNames: ["Batch A1", "Batch A2", "Batch A3"],
-      pairs: [
-        ["Batch A1", "Batch A2"],
-        ["Batch A2", "Batch A3"],
-        ["Batch A1", "Batch A3"]
-      ],
-      facultyPerBatch: 2,
-      fullClassFaculty: 2
-    };
-  } else if (semNum >= 7) {
-    batchConfig = {
-      numBatches: 3,
-      batchNames: ["Batch A1", "Batch A2", "Batch A3"],
-      pairs: [
-        ["Batch A1", "Batch A2"],
-        ["Batch A2", "Batch A3"],
-        ["Batch A1", "Batch A3"]
-      ],
-      facultyPerBatch: 2,
-      fullClassFaculty: 2
-    };
-  }
 
   return {
     ...DEFAULT_TIMETABLE_RULES,

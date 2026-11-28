@@ -193,7 +193,12 @@ const TimetableGrid = ({ schedule, timetable }) => {
                     const span = getSlotSpan(sessions[0]);
                     skipSlots[day] = span - 1;
                     
-                    const isLabGroup = sessions.length > 1 || (sessions[0].batch && sessions[0].batch.batchName);
+                    const isLabGroup = sessions.length > 1 || sessions.some(session =>
+                      session.type === 'lab' ||
+                      (session.batch && session.batch.batchName) ||
+                      session.subject?.subjectType === 'lab' ||
+                      (session.subject?.practicalHours || 0) > 0
+                    );
                     
                     return (
                       <td 
@@ -207,7 +212,7 @@ const TimetableGrid = ({ schedule, timetable }) => {
                               {sessions.map((s, sIdx) => {
                                 const code = s.subject?.subjectCode || s.subject?.subjectName || '';
                                 const bName = s.batch?.batchName;
-                                const roomName = s.room?.roomNumber || 'Lab';
+                                const roomName = s.labRoom?.labName || s.room?.labName || s.room?.roomNumber || 'Lab';
                                 const facList = Array.isArray(s.faculty)
                                   ? s.faculty.map(f => f?.name || f?.toString()).join(', ')
                                   : (s.faculty?.name || 'Faculty TBD');
@@ -215,9 +220,15 @@ const TimetableGrid = ({ schedule, timetable }) => {
                                 return (
                                   <div key={sIdx} className="bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs">
                                     <div className="font-extrabold text-indigo-900 flex items-center gap-1">
-                                      <span>{code}</span>
+                                      <span>{s.subject?.subjectName || code}</span>
+                                      {s.subject?.subjectCode && <span className="font-mono text-[10px]">{s.subject.subjectCode}</span>}
                                       {bName && <span className="bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded font-black">{bName}</span>}
                                     </div>
+                                    {s.startTime && s.endTime && (
+                                      <span className="text-[10px] font-semibold text-gray-600">
+                                        {formatTime(s.startTime)} – {formatTime(s.endTime)}
+                                      </span>
+                                    )}
                                     <span className="text-[11px] text-gray-700 font-semibold mt-0.5">
                                       📍 {roomName}
                                     </span>

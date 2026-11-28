@@ -67,6 +67,11 @@ exports.generateTimetable = async (req, res) => {
     const rooms = await Room.find(programFilter);
     const labs = await Lab.find(programFilter).populate('supportedSubjects');
     const subjects = await Subject.find({ semester, branch: branch || 'CSE', ...programFilter });
+    const divisions = await Division.find({
+      semester,
+      department: branch || 'CSE',
+      ...programFilter
+    });
     const batches = await Batch.find().populate('division');
     
     // 6. Apply constraints
@@ -79,6 +84,28 @@ exports.generateTimetable = async (req, res) => {
 
     if (!divisions.length || !subjects.length) {
       return res.status(400).json({ success: false, error: 'No divisions or subjects found for the given criteria' });
+    }
+
+    const labBatchCount = subjects
+      .filter(subject => subject.subjectType === 'lab' || subject.practicalHours > 0)
+      .reduce((count, subject) => Math.max(count, Number(subject.numberOfBatches) || 1), 0);
+    if (labBatchCount > 0) {
+      for (const division of divisions) {
+        const divisionName = String(division.divisionName || '').toUpperCase();
+        const batchPrefix = divisionName.includes('B') ? 'B' : 'A';
+        for (let index = 1; index <= labBatchCount; index++) {
+          const batchName = `${batchPrefix}${index}`;
+          const existingBatch = await Batch.findOne({ division: division._id, batchName });
+          if (!existingBatch) {
+            const batch = await Batch.create({
+              division: division._id,
+              batchName,
+              studentCount: Math.max(1, Math.ceil((division.strength || 1) / labBatchCount))
+            });
+            batches.push(batch);
+          }
+        }
+      }
     }
 
     const timetableRules = getRulesForSemester(parseInt(semester) || 1, req.body.program || 'UG', req.body.startTime);
@@ -112,14 +139,17 @@ exports.generateTimetable = async (req, res) => {
       const timetable = await Timetable.create({
         semester,
         division: divisions[0]._id,
+        program: prog,
         generatedSchedule: result.schedule.map(entry => ({
           day: entry.day,
           startTime: entry.startTime,
           endTime: entry.endTime,
           subject: entry.subject._id,
           faculty: Array.isArray(entry.faculty) ? entry.faculty.map(f => f._id) : [entry.faculty._id],
-          room: entry.room._id,
-          batch: entry.batch ? entry.batch._id : undefined
+          room: entry.type === 'lab' ? undefined : entry.room._id,
+          labRoom: entry.type === 'lab' ? entry.room._id : undefined,
+          batch: entry.batch ? entry.batch._id : undefined,
+          type: entry.type
         })),
         conflicts: conflictReport.conflicts.map(c => c.message),
         settings: {
@@ -277,11 +307,16 @@ exports.generateTimetableML = async (req, res) => {
           .filter(s => (s.subjectCode || '').toUpperCase().includes('UCSE') || (s.subjectName || '').toLowerCase().includes('program elective') || s.subjectType === 'elective' || s.elective)
           .map(s => s._id.toString())
       );
+      const labSubIds = new Set(
+        formattedSubjects
+          .filter(s => s.subjectType === 'lab' || s.practicalHours > 0)
+          .map(s => s._id.toString())
+      );
       const cleaned = {};
       Object.entries(processedFixedTimings).forEach(([divName, subMap]) => {
         cleaned[divName] = {};
         Object.entries(subMap || {}).forEach(([subId, slots]) => {
-          if (!peSubIds.has(subId.toString())) {
+          if (!peSubIds.has(subId.toString()) || labSubIds.has(subId.toString())) {
             cleaned[divName][subId] = slots;
           }
         });
@@ -329,7 +364,13 @@ exports.generateTimetableML = async (req, res) => {
       facultyMaxWorkloads: adjustedMaxWorkloads,
       fixedTimings: processedFixedTimings,
       entryMode: entryMode || 'dynamic',
-      labsConfig: (labsConfig && labsConfig.length > 0) ? labsConfig : labs.map((l, i) => ({ id: i + 1, name: l.labName, capacity: l.capacity })),
+      labsConfig: (labsConfig && labsConfig.length > 0) ? labsConfig : labs.map((l, i) => ({
+        _id: l._id.toString(),
+        id: l._id.toString(),
+        name: l.labName,
+        labName: l.labName,
+        capacity: l.capacity
+      })),
       semester: semesterVal,
       branch: branch || 'CSE',
       timetableRules,
@@ -398,6 +439,7 @@ exports.saveTimetableML = async (req, res) => {
     const Timetable = require('../models/Timetable');
     const Division = require('../models/Division');
     const Batch = require('../models/Batch');
+    const Lab = require('../models/Lab');
     const mongoose = require('mongoose');
 
     const prog = program || 'UG';
@@ -417,6 +459,11 @@ exports.saveTimetableML = async (req, res) => {
       const inputDiv = Array.isArray(inputDivisions) ? inputDivisions.find(d => d.name === divName) : null;
       const targetStrength = inputDiv?.strength || (prog === 'PG' ? 30 : 60);
       const targetRoom = inputDiv?.assignedRoom || inputDiv?.rawRoomNumber || '';
+      const batchCount = Math.max(1, new Set(schedule
+        .map(entry => entry.batch?.batchName)
+        .filter(Boolean)
+        .map(name => name.toString().trim().replace(/^batch\s*/i, '').toUpperCase())
+      ).size);
 
       let div = divisions.find(d => d.divisionName === divName);
       if (!div) {
@@ -445,7 +492,7 @@ exports.saveTimetableML = async (req, res) => {
             const normalizedBatch = entry.batch.batchName.toString().trim().replace(/^batch\s*/i, '').toUpperCase();
             let batch = await Batch.findOne({ batchName: normalizedBatch, division: div._id });
             if (!batch) {
-                const fallbackCount = prog === 'PG' ? (div.strength || 30) : Math.max(1, Math.ceil((div.strength || 60) / 3));
+                const fallbackCount = Math.max(1, Math.ceil((div.strength || (prog === 'PG' ? 30 : 60)) / batchCount));
                 batch = await Batch.create({ batchName: normalizedBatch, division: div._id, studentCount: fallbackCount });
             }
             batchId = batch._id;
@@ -453,9 +500,17 @@ exports.saveTimetableML = async (req, res) => {
         }
 
         let roomId = undefined;
+        let labRoomId = undefined;
+        const labRoomValue = entry.labRoom || (entry.type === 'lab' ? entry.room : null);
+        if (labRoomValue) {
+          const candidateId = typeof labRoomValue === 'object' ? labRoomValue._id : labRoomValue;
+          if (candidateId && mongoose.Types.ObjectId.isValid(candidateId) && await Lab.exists({ _id: candidateId })) {
+            labRoomId = candidateId;
+          }
+        }
         if (entry.room) {
           const rid = typeof entry.room === 'object' ? entry.room._id : entry.room;
-          if (rid && mongoose.Types.ObjectId.isValid(rid)) {
+          if (rid && !labRoomId && mongoose.Types.ObjectId.isValid(rid)) {
             roomId = rid;
           }
         }
@@ -473,6 +528,9 @@ exports.saveTimetableML = async (req, res) => {
         }
 
         const subjectId = (entry.subject && typeof entry.subject === 'object') ? entry.subject._id : entry.subject;
+        const labFacultyValue = entry.labFaculty
+          ? (typeof entry.labFaculty === 'object' ? entry.labFaculty._id : entry.labFaculty)
+          : undefined;
 
         formattedSchedule.push({
           day: entry.day,
@@ -481,7 +539,15 @@ exports.saveTimetableML = async (req, res) => {
           subject: subjectId,
           faculty: facultyIds,
           room: roomId,
-          batch: batchId
+          labRoom: labRoomId,
+          labAssistants: (Array.isArray(entry.labAssistants) ? entry.labAssistants : [])
+            .map(f => (typeof f === 'object' ? f?._id : f))
+            .filter(id => id && mongoose.Types.ObjectId.isValid(id)),
+          labFaculty: labFacultyValue && mongoose.Types.ObjectId.isValid(labFacultyValue)
+            ? labFacultyValue
+            : undefined,
+          batch: batchId,
+          type: entry.type
         });
       }
 
@@ -541,6 +607,9 @@ exports.getTimetable = async (req, res) => {
       .populate('generatedSchedule.subject')
       .populate('generatedSchedule.faculty')
       .populate('generatedSchedule.room')
+      .populate('generatedSchedule.labRoom')
+      .populate('generatedSchedule.labAssistants')
+      .populate('generatedSchedule.labFaculty')
       .populate('generatedSchedule.batch');
 
     if (!timetable) return res.status(404).json({ success: false, error: 'Timetable not found' });

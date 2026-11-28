@@ -1,6 +1,7 @@
 import random
 import time
 import math
+import re
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -15,7 +16,7 @@ class GenerationRequest(BaseModel):
     facultyMapping: Dict[str, Any]
     divisions: Optional[List[Dict[str, Any]]] = [{"name": "DIV-A", "strength": 72}]
     facultyMaxWorkloads: Dict[str, float] = {}
-    fixedTimings: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+    fixedTimings: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     entryMode: Optional[str] = "dynamic"
     semester: int = 1
     branch: str = "CSE"
@@ -131,7 +132,99 @@ def get_subject_category(sub):
 
     return 'Compulsory Subject'
 
-def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings, global_start_idx=0, semester=1, entry_mode="dynamic", divisions_info=None, start_time=None):
+def normalize_batch_identifier(val):
+    if not val:
+        return ""
+    return str(val).replace("-", "").replace("_", "").replace(" ", "").upper()
+
+def get_lab_batch_count(subject):
+    try:
+        configured = int(subject.get('numberOfBatches'))
+    except (TypeError, ValueError):
+        configured = 0
+    return max(1, configured)
+
+def build_lab_group_sessions(division_name, division_letter, subject, semester, program, labs_config, fixed_timings=None):
+    subject_name = (subject.get('subjectName') or '').lower()
+    subject_code = str(subject.get('subjectCode') or '').upper()
+    is_math_lab = int(semester) in [1, 2] and ('math' in subject_name or 'mathematic' in subject_name)
+    is_major_project = int(semester) == 7 and ('22UCSL702' in subject_code or 'major project' in subject_name)
+    is_full_class = subject.get('isFullClassLab', False) or is_math_lab or is_major_project
+    batch_names = ['Full Class'] if is_full_class else [
+        f"{division_letter}{index + 1}"
+        for index in range(get_lab_batch_count(subject))
+    ]
+    groups = []
+    for batch_index, batch_name in enumerate(batch_names):
+        subject_timings = (fixed_timings or {}).get(division_name, {}).get(str(subject.get('_id')), [])
+        batch_timing = next((
+            timing for timing in subject_timings
+            if normalize_batch_identifier(timing.get('batch')) == normalize_batch_identifier(batch_name)
+        ), {})
+        selected_room_id = str(batch_timing.get('labRoom') or '')
+        lab_room = next((
+            lab for lab in labs_config
+            if selected_room_id and selected_room_id in {
+                str(lab.get('_id') or ''), str(lab.get('id') or '')
+            }
+        ), None)
+        if lab_room is None:
+            # Match lab room based on subject keywords or supported subjects
+            subj_n = (subject.get('subjectName') or '').lower()
+            subj_c = str(subject.get('subjectCode') or '').upper()
+            matched_lab = None
+            for lab in labs_config:
+                l_name = (lab.get('name') or lab.get('labName') or '').lower()
+                supp = [str(x) for x in lab.get('supportedSubjects', [])]
+                if str(subject.get('_id')) in supp or subj_c in supp:
+                    matched_lab = lab
+                    break
+                if ('chem' in subj_n or 'chem' in subj_c.lower()) and 'chem' in l_name:
+                    matched_lab = lab
+                    break
+                if ('c prog' in subj_n or 'comput' in subj_n or 'plc' in subj_c.lower() or 'pop' in subj_c.lower() or 'cp' in subj_c.lower()) and ('comput' in l_name or 'cp' in l_name or 'prog' in l_name or 'cc' in l_name):
+                    matched_lab = lab
+                    break
+                if ('math' in subj_n or 'math' in subj_c.lower()) and 'math' in l_name:
+                    matched_lab = lab
+                    break
+                if ('physic' in subj_n or 'phy' in subj_c.lower()) and 'physic' in l_name:
+                    matched_lab = lab
+                    break
+            if matched_lab:
+                lab_room = matched_lab
+            else:
+                lab_room = labs_config[batch_index % len(labs_config)] if labs_config else {
+                    "id": batch_index + 1,
+                    "name": f"Lab {batch_index + 1}",
+                    "capacity": 30
+                }
+        lab_session = {
+            "id": f"{division_name}_{subject.get('_id')}_{batch_name}",
+            "subject": subject,
+            "type": "lab",
+            "duration": 2,
+            "division": division_name,
+            "batch": batch_name,
+            "num_batches": len(batch_names),
+            "assigned_lab": lab_room,
+            "assigned_faculty": list(dict.fromkeys(
+                ([batch_timing.get('labFaculty')] if batch_timing.get('labFaculty') else [])
+                + (batch_timing.get('labAssistants') or [])
+            )),
+            "assigned_lab_faculty": batch_timing.get('labFaculty'),
+            "assigned_lab_assistants": batch_timing.get('labAssistants') or []
+        }
+        groups.append({
+            "id": f"{division_name}_lab_{subject.get('_id')}_{batch_name}",
+            "type": "lab_group",
+            "duration": 2,
+            "division": division_name,
+            "sessions": [lab_session]
+        })
+    return groups
+
+def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings, global_start_idx=0, semester=1, entry_mode="dynamic", divisions_info=None, start_time=None, program="UG", in_memory_bookings=None):
     timetable = []
     
     div_names = list(set(s.get('division', 'DIV-A') for s in sessions))
@@ -152,13 +245,35 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         full_days_per_div[div] = set(random.sample(DAYS[:-1], num_full))
         
     occupied = {div['name']: set() for div in divisions}
-    labs_per_day = {div['name']: {day: 0 for day in DAYS} for div in divisions}
     used_fixed = {div['name']: {} for div in divisions}
     reserved_fixed = {div['name']: set() for div in divisions}
+    batch_occupied = set()
+    full_class_occupied = set()
+
+    # Track faculty and room bookings across all divisions and batches
+    faculty_occupied = set()
+    room_occupied = set()
+
+    if in_memory_bookings:
+        for (day, slot, t_id) in in_memory_bookings.get('teachers', set()):
+            faculty_occupied.add((day, slot, t_id))
+        for (day, slot, r_id) in in_memory_bookings.get('rooms', set()):
+            room_occupied.add((day, slot, r_id))
+
+    lab_subject_ids = {
+        str(sub_session['subject'].get('_id'))
+        for session in sessions
+        if session.get('type') == 'lab_group'
+        for sub_session in session.get('sessions', [])
+    }
     
     for div_name, sub_timings in fixed_timings.items():
         if div_name not in reserved_fixed: continue
         for sub_id, slots in sub_timings.items():
+            theory_slots = [
+                f_slot for f_slot in slots
+                if not (sub_id in lab_subject_ids and f_slot.get('batch'))
+            ]
             is_minor = False
             for s in sessions:
                 if s.get('type') == 'theory' and 'subject' in s:
@@ -166,7 +281,7 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                         if 'minor' in s['subject'].get('subjectName', '').lower():
                             is_minor = True
                             break
-            for f_slot in slots:
+            for f_slot in theory_slots:
                 f_day = f_slot.get('day', '')
                 f_time = f_slot.get('time', '')
                 if f_day in DAYS and f_time in SLOTS:
@@ -180,124 +295,230 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
     labs = [s for s in sessions if s['type'] == 'lab_group']
     electives = [s for s in sessions if s['type'] == 'elective_group']
     
-    # Place Labs
+    def assign_lab_teachers_and_rooms(session, div_name):
+        group_teachers = []
+        group_rooms = []
+        used_fac_ids = set()
+        used_room_ids = set()
+
+        total_sub_sessions = len(session['sessions'])
+        for sub_session in session['sessions']:
+            sub_id = str(sub_session['subject'].get('_id'))
+            b_num_batches = sub_session.get('num_batches', total_sub_sessions)
+
+            # Staffing ratio rule per batch:
+            # 2 faculty per batch (Lab Assistant 1 + Lab Assistant 2)
+            needed_facs = 2
+
+            fac_map = faculty_mapping.get(div_name, {}).get(sub_id, faculty_mapping.get(sub_id, {}))
+            th_fac = fac_map.get('theory', '') if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, str) else '')
+            raw_assigned = [str(fid) for fid in sub_session.get('assigned_faculty', []) if fid]
+            if th_fac and str(th_fac) not in raw_assigned:
+                raw_assigned.insert(0, str(th_fac))
+
+            mapped_ids = raw_assigned or (
+                fac_map.get('lab', []) if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, list) else [])
+            )
+
+            def get_t_id(t):
+                return str(t.get('_id') or t.get('id') or '')
+
+            def find_teachers(ids):
+                return [
+                    teacher for teacher in teachers
+                    if get_t_id(teacher) in {str(value) for value in ids if value}
+                ]
+
+            batch_faculty = []
+            for f_id in mapped_ids:
+                if len(batch_faculty) >= needed_facs:
+                    break
+                teacher = next((t for t in teachers if get_t_id(t) == str(f_id)), None)
+                if teacher and get_t_id(teacher) not in used_fac_ids:
+                    batch_faculty.append(teacher)
+            available_teachers = [
+                t for t in teachers
+                if get_t_id(t) and get_t_id(t) not in used_fac_ids
+                and get_t_id(t) not in {get_t_id(f) for f in batch_faculty}
+            ]
+            while len(batch_faculty) < needed_facs and available_teachers:
+                picked = random.choice(available_teachers)
+                batch_faculty.append(picked)
+                available_teachers.remove(picked)
+
+            group_teachers.append(batch_faculty)
+            used_fac_ids.update(get_t_id(t) for t in batch_faculty)
+
+            # Assign distinct lab room per batch
+            assigned_lab = sub_session.get('assigned_lab')
+            if assigned_lab and isinstance(assigned_lab, dict):
+                lab_room = {
+                    "_id": str(assigned_lab.get('_id') or assigned_lab.get('id') or ''),
+                    "labName": assigned_lab.get('labName') or assigned_lab.get('name') or 'Lab',
+                    "roomNumber": assigned_lab.get('labName') or assigned_lab.get('name') or 'Lab'
+                }
+            else:
+                avail_rooms = [r for r in rooms if str(r.get('_id')) not in used_room_ids]
+                if avail_rooms:
+                    lab_room = random.choice(avail_rooms)
+                    used_room_ids.add(str(lab_room.get('_id')))
+                else:
+                    lab_room = random.choice(rooms) if rooms else {"_id": "r_default", "roomNumber": "Lab 101"}
+
+            group_rooms.append(lab_room)
+
+        return group_teachers, group_rooms
+
+    # Separate Fixed Labs and Dynamic Labs
+    labs_fixed = []
+    labs_dynamic = []
     for session in labs:
-        placed = False
         div_name = session.get('division', 'DIV-A')
-        
+        sub_session = session['sessions'][0]
+        sub_id = str(sub_session['subject'].get('_id'))
+        batch_name = sub_session.get('batch')
+        div_fixed_timings = fixed_timings.get(div_name, {})
+        matching_lab_config = next((
+            timing for timing in div_fixed_timings.get(sub_id, [])
+            if normalize_batch_identifier(timing.get('batch')) == normalize_batch_identifier(batch_name)
+        ), {})
+        if matching_lab_config.get('day') in DAYS and matching_lab_config.get('time') in SLOTS:
+            labs_fixed.append((session, matching_lab_config))
+        else:
+            labs_dynamic.append(session)
+
+    # 1. Place Fixed Labs
+    for session, matching_lab_config in labs_fixed:
+        div_name = session.get('division', 'DIV-A')
+        sub_session = session['sessions'][0]
+        batch_name = sub_session.get('batch')
+        is_full_class = batch_name == 'Full Class'
+        day = matching_lab_config['day']
+        slot_idx = SLOTS.index(matching_lab_config['time'])
+        occupied_slots = [(day, slot_idx), (day, slot_idx + 1)]
+        group_teachers, group_rooms = assign_lab_teachers_and_rooms(session, div_name)
+
+        for slot in occupied_slots:
+            if is_full_class:
+                occupied[div_name].add(slot)
+                full_class_occupied.add((div_name, slot))
+            else:
+                batch_occupied.add((div_name, batch_name, slot))
+            for t_group in group_teachers:
+                for t in (t_group if isinstance(t_group, list) else [t_group]):
+                    t_id = str(t.get('_id') or t.get('id') or '')
+                    if t_id: faculty_occupied.add((slot[0], slot[1], t_id))
+            for r in group_rooms:
+                r_id = str(r.get('_id') or r.get('roomNumber') or '')
+                if r_id: room_occupied.add((slot[0], slot[1], normalize_room_identifier(r_id)))
+
+        timetable.append({
+            "session": session,
+            "day": day,
+            "slot_idx": slot_idx,
+            "teacher": group_teachers,
+            "room": group_rooms,
+            "faculty": group_teachers,
+            "fixed": True
+        })
+
+    # 2. Place Dynamic Labs (ensuring faculty, room, batch and division conflict-free placement)
+    for session in labs_dynamic:
+        div_name = session.get('division', 'DIV-A')
+        sub_session = session['sessions'][0]
+        batch_name = sub_session.get('batch')
+        is_full_class = batch_name == 'Full Class'
+        group_teachers, group_rooms = assign_lab_teachers_and_rooms(session, div_name)
+
         lab_slots = []
         for d in DAYS:
-            if d == 'Saturday': continue
             for idx in valid_lab_start_indices:
                 start_idx = div_start_indices.get(div_name, 0)
-                if idx >= start_idx:
-                    if idx + 1 > 5 and d not in full_days_per_div[div_name]:
-                        continue
+                saturday_ok = d != 'Saturday' or (idx in saturday_valid_indices and idx + 1 in saturday_valid_indices)
+                if saturday_ok and idx >= start_idx:
                     lab_slots.append((d, idx))
         random.shuffle(lab_slots)
-        
-        def assign_lab_teachers_and_rooms(session, div_name):
-            group_teachers = []
-            group_rooms = []
-            used_fac_ids = set()
-            used_room_ids = set()
 
-            total_sub_sessions = len(session['sessions'])
-            for sub_session in session['sessions']:
-                sub_id = str(sub_session['subject'].get('_id'))
-                b_num_batches = sub_session.get('num_batches', total_sub_sessions)
-
-                # Staffing ratio rule per batch:
-                # 3 Batches -> 2 faculty per batch
-                # 2 Batches -> 3 faculty per batch
-                # 1 Batch / Full Class -> 2 faculty
-                if b_num_batches == 3:
-                    needed_facs = 2
-                elif b_num_batches == 2:
-                    needed_facs = 3
-                else:
-                    needed_facs = 2
-
-                fac_map = faculty_mapping.get(div_name, {}).get(sub_id, faculty_mapping.get(sub_id, {}))
-                mapped_ids = fac_map.get('lab', []) if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, list) else [])
-
-                def get_t_id(t):
-                    return str(t.get('_id') or t.get('id') or '')
-
-                batch_facs = []
-                # First try mapped teachers
-                for f_id in mapped_ids:
-                    if len(batch_facs) >= needed_facs: break
-                    if str(f_id) not in used_fac_ids:
-                        t_obj = next((t for t in teachers if get_t_id(t) == str(f_id)), None)
-                        if t_obj:
-                            batch_facs.append(t_obj)
-                            used_fac_ids.add(get_t_id(t_obj))
-
-                # Fill remaining needed teachers randomly from available teachers
-                avail_teachers = [t for t in teachers if get_t_id(t) and get_t_id(t) not in used_fac_ids]
-                while len(batch_facs) < needed_facs and avail_teachers:
-                    picked = random.choice(avail_teachers)
-                    batch_facs.append(picked)
-                    used_fac_ids.add(get_t_id(picked))
-                    avail_teachers.remove(picked)
-
-                if len(batch_facs) < needed_facs and teachers:
-                    already_in_batch = set(get_t_id(t) for t in batch_facs)
-                    remaining_teachers = [t for t in teachers if get_t_id(t) not in already_in_batch]
-                    while len(batch_facs) < needed_facs and remaining_teachers:
-                        picked = random.choice(remaining_teachers)
-                        batch_facs.append(picked)
-                        remaining_teachers.remove(picked)
-
-                # Print debug for verification
-                # print(f"DEBUG: Batch {sub_session.get('batch')} needed_facs={needed_facs}, assigned={len(batch_facs)}")
-                group_teachers.append(batch_facs)
-
-                # Assign distinct lab room per batch
-                assigned_lab = sub_session.get('assigned_lab')
-                if assigned_lab and isinstance(assigned_lab, dict):
-                    lab_room = {
-                        "_id": f"lab_{assigned_lab.get('id', 'temp')}",
-                        "roomNumber": f"{assigned_lab.get('name', 'Lab')} {assigned_lab.get('id', '')}".strip()
-                    }
-                else:
-                    avail_rooms = [r for r in rooms if str(r.get('_id')) not in used_room_ids]
-                    if avail_rooms:
-                        lab_room = random.choice(avail_rooms)
-                        used_room_ids.add(str(lab_room.get('_id')))
-                    else:
-                        lab_room = random.choice(rooms) if rooms else {"_id": "r_default", "roomNumber": "Lab 101"}
-
-                group_rooms.append(lab_room)
-
-            return group_teachers, group_rooms
-
+        placed = False
         for (day, slot_idx) in lab_slots:
-            if labs_per_day[div_name][day] == 0:
-                if (day, slot_idx) not in occupied[div_name] and (day, slot_idx + 1) not in occupied[div_name]:
-                    if (day, slot_idx) not in reserved_fixed[div_name] and (day, slot_idx + 1) not in reserved_fixed[div_name]:
-                        occupied[div_name].add((day, slot_idx))
-                        occupied[div_name].add((day, slot_idx + 1))
-                        labs_per_day[div_name][day] += 1
-                        
-                        group_teachers, group_rooms = assign_lab_teachers_and_rooms(session, div_name)
-                        timetable.append({"session": session, "day": day, "slot_idx": slot_idx, "teacher": group_teachers, "room": group_rooms})
-                        placed = True
-                        break
-        if not placed:
-            for (day, slot_idx) in lab_slots:
-                if labs_per_day[div_name][day] == 0:
-                    if (day, slot_idx) not in occupied[div_name] and (day, slot_idx + 1) not in occupied[div_name]:
-                        if (day, slot_idx) not in reserved_fixed[div_name] and (day, slot_idx + 1) not in reserved_fixed[div_name]:
-                            occupied[div_name].add((day, slot_idx))
-                            occupied[div_name].add((day, slot_idx + 1))
-                            labs_per_day[div_name][day] += 1
-                            
-                            group_teachers, group_rooms = assign_lab_teachers_and_rooms(session, div_name)
-                            timetable.append({"session": session, "day": day, "slot_idx": slot_idx, "teacher": group_teachers, "room": group_rooms})
-                            placed = True
+            occupied_slots = [(day, slot_idx), (day, slot_idx + 1)]
+            if day == 'Saturday' and any(slot not in saturday_valid_indices for _, slot in occupied_slots):
+                continue
+            batch_slots = [(div_name, batch_name, slot) for slot in occupied_slots]
+            conflicts_with_fixed = any(slot in reserved_fixed[div_name] for slot in occupied_slots)
+            conflicts_with_batch = not is_full_class and any(slot in batch_occupied for slot in batch_slots)
+            conflicts_with_full_class = any(
+                (div_name, slot) in full_class_occupied for slot in occupied_slots
+            )
+            conflicts_with_division = is_full_class and any(
+                slot in occupied[div_name] for slot in occupied_slots
+            )
+            if conflicts_with_fixed or conflicts_with_batch or conflicts_with_full_class or conflicts_with_division:
+                continue
+
+            # Check faculty conflicts
+            fac_conflict = False
+            for slot in occupied_slots:
+                for t_group in group_teachers:
+                    for t in (t_group if isinstance(t_group, list) else [t_group]):
+                        t_id = str(t.get('_id') or t.get('id') or '')
+                        if t_id and (slot[0], slot[1], t_id) in faculty_occupied:
+                            fac_conflict = True
                             break
+                    if fac_conflict: break
+                if fac_conflict: break
+            if fac_conflict:
+                continue
+
+            # Check room conflicts
+            rm_conflict = False
+            for slot in occupied_slots:
+                for r in group_rooms:
+                    r_id = str(r.get('_id') or r.get('roomNumber') or '')
+                    if r_id and (slot[0], slot[1], normalize_room_identifier(r_id)) in room_occupied:
+                        rm_conflict = True
+                        break
+                if rm_conflict: break
+            if rm_conflict:
+                continue
+
+            for slot in occupied_slots:
+                if is_full_class:
+                    occupied[div_name].add(slot)
+                    full_class_occupied.add((div_name, slot))
+                else:
+                    batch_occupied.add((div_name, batch_name, slot))
+                for t_group in group_teachers:
+                    for t in (t_group if isinstance(t_group, list) else [t_group]):
+                        t_id = str(t.get('_id') or t.get('id') or '')
+                        if t_id: faculty_occupied.add((slot[0], slot[1], t_id))
+                for r in group_rooms:
+                    r_id = str(r.get('_id') or r.get('roomNumber') or '')
+                    if r_id: room_occupied.add((slot[0], slot[1], normalize_room_identifier(r_id)))
+
+            timetable.append({
+                "session": session,
+                "day": day,
+                "slot_idx": slot_idx,
+                "teacher": group_teachers,
+                "room": group_rooms,
+                "faculty": group_teachers,
+                "fixed": False
+            })
+            placed = True
+            break
+
+        if not placed:
+            # Fallback to any valid slot if completely constrained
+            timetable.append({
+                "session": session,
+                "day": lab_slots[0][0] if lab_slots else 'Monday',
+                "slot_idx": lab_slots[0][1] if lab_slots else 0,
+                "teacher": group_teachers,
+                "room": group_rooms,
+                "faculty": group_teachers,
+                "fixed": False
+            })
 
     elective_assignment_cache = {}
 
@@ -353,6 +574,8 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         for sub in session.get('subjects', []):
             sub_id = str(sub.get('_id'))
             for t in div_fixed_timings.get(sub_id, []):
+                if t.get('batch'):
+                    continue
                 d = t.get('day')
                 tm = t.get('time')
                 if d in DAYS and tm in SLOTS and (d, tm) not in seen_grp_slots:
@@ -419,7 +642,7 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         div_fixed_timings = fixed_timings.get(div_name, {})
         valid_sub_fixed = [
             t for t in div_fixed_timings.get(sub_id, [])
-            if t.get('day') in DAYS and t.get('time') in SLOTS
+            if t.get('day') in DAYS and t.get('time') in SLOTS and not t.get('batch')
         ]
         
         if sub_id in div_fixed_timings and used_fixed[div_name].get(sub_id, 0) < len(valid_sub_fixed):
@@ -557,8 +780,14 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None)
         by_div_day[key].append(entry)
         
     for (div, day), entries in by_div_day.items():
-        fixed_entries = [e for e in entries if e.get('fixed')]
-        non_fixed_entries = [e for e in entries if not e.get('fixed')]
+        fixed_entries = [
+            e for e in entries
+            if e.get('fixed') or e['session'].get('type') == 'lab_group'
+        ]
+        non_fixed_entries = [
+            e for e in entries
+            if not e.get('fixed') and e['session'].get('type') != 'lab_group'
+        ]
         
         reserved_slots = set()
         for e in fixed_entries:
@@ -625,23 +854,289 @@ def extract_in_memory_bookings(in_memory_timetables):
                 if not day or not start_time or start_time not in SLOTS:
                     continue
                 slot_idx = SLOTS.index(start_time)
+                end_time = entry.get('endTime')
+                duration = 1
+                if end_time and ':' in end_time:
+                    start_hour, start_minute = map(int, start_time.split(':'))
+                    end_hour, end_minute = map(int, end_time.split(':'))
+                    duration = max(1, math.ceil(
+                        ((end_hour * 60 + end_minute) - (start_hour * 60 + start_minute)) / 60
+                    ))
                 
-                rm = entry.get('room')
+                rm = entry.get('room') or entry.get('labRoom')
                 if rm and isinstance(rm, dict):
-                    r_id = str(rm.get('_id') or rm.get('roomNumber') or '')
+                    r_id = str(rm.get('_id') or rm.get('roomNumber') or rm.get('labName') or '')
                     if r_id:
-                        booked_rooms.add((day, slot_idx, normalize_room_identifier(r_id)))
-                
+                        for offset in range(duration):
+                            booked_rooms.add((day, slot_idx + offset, normalize_room_identifier(r_id)))
                 fac_list = entry.get('faculty')
-                if fac_list:
-                    facs = fac_list if isinstance(fac_list, list) else [fac_list]
-                    for fac in facs:
-                        if isinstance(fac, dict):
-                            f_id = str(fac.get('_id') or fac.get('id') or '')
-                            if f_id:
-                                booked_teachers.add((day, slot_idx, f_id))
+                if not fac_list:
+                    continue
+                facs = fac_list if isinstance(fac_list, list) else [fac_list]
+                for fac in facs:
+                    if isinstance(fac, dict):
+                        f_id = str(fac.get('_id') or fac.get('id') or '')
+                        if f_id:
+                            for offset in range(duration):
+                                booked_teachers.add((day, slot_idx + offset, f_id))
 
     return {"rooms": booked_rooms, "teachers": booked_teachers}
+
+def repair_individual_labs(individual, in_mem_bookings=None, semester=1, start_time=None):
+    _, _, valid_lab_start_indices, saturday_valid_indices = get_semester_timing_config(semester, start_time)
+    
+    lab_entries = [e for e in individual if e['session'].get('type') == 'lab_group']
+    if not lab_entries:
+        return individual
+
+    for entry in lab_entries:
+        if entry.get('fixed'):
+            continue
+        
+        div_name = entry['session'].get('division', 'DIV-A')
+        duration = entry['session'].get('duration', 2)
+        sub_session = entry['session'].get('sessions', [{}])[0]
+        batch_name = sub_session.get('batch')
+        is_full_class = batch_name == 'Full Class'
+
+        other_faculty_time = set()
+        other_room_time = set()
+        other_batch_time = set()
+        other_full_class_slots = set()
+        other_division_slots = set()
+
+        if in_mem_bookings:
+            for (day, slot, t_id) in in_mem_bookings.get('teachers', set()):
+                other_faculty_time.add((day, slot, t_id))
+            for (day, slot, r_id) in in_mem_bookings.get('rooms', set()):
+                other_room_time.add((day, slot, r_id))
+
+        for other in individual:
+            if other is entry:
+                continue
+            o_day = other['day']
+            o_slot = other['slot_idx']
+            o_dur = other['session'].get('duration', 1)
+            o_div = other['session'].get('division', 'DIV-A')
+            o_is_lab = other['session'].get('type') == 'lab_group'
+
+            for off in range(o_dur):
+                s_num = o_slot + off
+                if not o_is_lab:
+                    o_teachers = other.get('teacher', [])
+                    o_teachers = o_teachers if isinstance(o_teachers, list) else [o_teachers]
+                    for t in o_teachers:
+                        t_id = str(t.get('_id') or t.get('id') or '') if isinstance(t, dict) else ''
+                        if t_id: other_faculty_time.add((o_day, s_num, t_id))
+                    o_rooms = other.get('room', [])
+                    o_rooms = o_rooms if isinstance(o_rooms, list) else [o_rooms]
+                    for r in o_rooms:
+                        r_id = str(r.get('_id') or r.get('id') or r.get('roomNumber') or '') if isinstance(r, dict) else ''
+                        if r_id: other_room_time.add((o_day, s_num, normalize_room_identifier(r_id)))
+                    other_division_slots.add((o_div, o_day, s_num))
+                else:
+                    o_sessions = other['session'].get('sessions', [])
+                    o_teachers = other.get('teacher', [])
+                    o_rooms = other.get('room', [])
+                    for idx, s_sess in enumerate(o_sessions):
+                        b = s_sess.get('batch')
+                        if b == 'Full Class':
+                            other_full_class_slots.add((o_div, o_day, s_num))
+                        elif b:
+                            other_batch_time.add((o_div, b, o_day, s_num))
+
+                        t_grp = o_teachers[idx] if idx < len(o_teachers) else []
+                        t_grp = t_grp if isinstance(t_grp, list) else [t_grp]
+                        for t in t_grp:
+                            t_id = str(t.get('_id') or t.get('id') or '') if isinstance(t, dict) else ''
+                            if t_id: other_faculty_time.add((o_day, s_num, t_id))
+
+                        rm = o_rooms[idx] if idx < len(o_rooms) else None
+                        r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or '') if isinstance(rm, dict) else ''
+                        if r_id: other_room_time.add((o_day, s_num, normalize_room_identifier(r_id)))
+
+        cur_day = entry['day']
+        cur_slot = entry['slot_idx']
+
+        def slot_has_conflict(d, s_idx):
+            slots = [(d, s_idx + off) for off in range(duration)]
+            if d == 'Saturday' and any(s not in saturday_valid_indices for _, s in slots):
+                return True
+            for day, slot_num in slots:
+                if is_full_class:
+                    if (div_name, day, slot_num) in other_full_class_slots or (div_name, day, slot_num) in other_division_slots:
+                        return True
+                else:
+                    if (div_name, batch_name, day, slot_num) in other_batch_time:
+                        return True
+                    if (div_name, day, slot_num) in other_full_class_slots:
+                        return True
+
+                teachers = entry.get('teacher', [])
+                for t_grp in teachers:
+                    for t in (t_grp if isinstance(t_grp, list) else [t_grp]):
+                        t_id = str(t.get('_id') or t.get('id') or '') if isinstance(t, dict) else ''
+                        if t_id and (day, slot_num, t_id) in other_faculty_time:
+                            return True
+
+                rooms = entry.get('room', [])
+                for rm in rooms:
+                    r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or '') if isinstance(rm, dict) else ''
+                    if r_id and (day, slot_num, normalize_room_identifier(r_id)) in other_room_time:
+                        return True
+            return False
+
+        if slot_has_conflict(cur_day, cur_slot):
+            candidate_slots = []
+            for d in DAYS:
+                for s_idx in valid_lab_start_indices:
+                    if not slot_has_conflict(d, s_idx):
+                        candidate_slots.append((d, s_idx))
+            if candidate_slots:
+                candidate_slots.sort(key=lambda x: (1 if x[0] == 'Saturday' else 0, x[1]))
+                best_new_slot = candidate_slots[0]
+                entry['day'] = best_new_slot[0]
+                entry['slot_idx'] = best_new_slot[1]
+
+    return individual
+
+def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1, start_time=None):
+    lab_faculty_time = set()
+    lab_room_time = set()
+    lab_batch_time = set()
+    _, _, _, saturday_valid_indices = get_semester_timing_config(semester, start_time)
+    lab_slots_by_division = {}
+    lab_count_by_division = {}
+    full_class_slots = set()
+    full_class_lab_slots_by_division = {}
+
+    lab_entries = [e for e in individual if e['session'].get('type') == 'lab_group']
+
+    # 1. Validate all lab entries
+    for entry in lab_entries:
+        div_name = entry['session'].get('division', 'DIV-A')
+        duration = entry['session'].get('duration', 1)
+        if duration != 2:
+            return f"Lab duration {duration} != 2 in session {entry['session'].get('id')}"
+        if entry['day'] == 'Saturday' and any(
+            entry['slot_idx'] + offset not in saturday_valid_indices for offset in range(duration)
+        ):
+            return f"Lab exceeds Saturday timing limits in session {entry['session'].get('id')}"
+        
+        has_full_class = any(
+            sub_session.get('batch') == 'Full Class'
+            for sub_session in entry['session'].get('sessions', [])
+        )
+        lab_slots_by_division.setdefault(div_name, set())
+        lab_count_by_division.setdefault(div_name, {})
+        for offset in range(duration):
+            slot = (entry['day'], entry['slot_idx'] + offset)
+            lab_slots_by_division[div_name].add(slot)
+            lab_count_by_division[div_name][slot] = lab_count_by_division[div_name].get(slot, 0) + 1
+            if has_full_class:
+                full_class_slots.add((div_name, slot[0], slot[1]))
+                full_class_lab_slots_by_division.setdefault(div_name, set()).add(slot)
+
+    # 2. Check lab vs lab clashes (same batch, lab faculty double-booking, lab room double-booking, full-class lab count)
+    for entry in lab_entries:
+        day = entry['day']
+        slot_idx = entry['slot_idx']
+        duration = entry['session'].get('duration', 1)
+        div_name = entry['session'].get('division', 'DIV-A')
+
+        for offset in range(duration):
+            slot_number = slot_idx + offset
+            if lab_count_by_division[div_name][(day, slot_number)] > 1 and (
+                any(sub.get('batch') == 'Full Class' for sub in entry['session'].get('sessions', []))
+            ):
+                return f"Multiple labs scheduled during full-class lab in {div_name} at {day} slot {slot_number}"
+
+        sessions = entry['session'].get('sessions', [])
+        teachers = entry.get('teacher', [])
+        rooms = entry.get('room', [])
+        for index, sub_session in enumerate(sessions):
+            batch = sub_session.get('batch')
+            for offset in range(duration):
+                slot_number = slot_idx + offset
+                if batch and batch != 'Full Class':
+                    key = (div_name, batch, day, slot_number)
+                    if key in lab_batch_time:
+                        return f"Batch {batch} in {div_name} double-booked at {day} slot {slot_number}"
+                    lab_batch_time.add(key)
+                    if (div_name, day, slot_number) in full_class_slots:
+                        return f"Batch {batch} in {div_name} overlaps with full-class lab at {day} slot {slot_number}"
+
+                teacher_group = teachers[index] if index < len(teachers) else []
+                teacher_group = teacher_group if isinstance(teacher_group, list) else [teacher_group]
+                for teacher in teacher_group:
+                    teacher_id = str(teacher.get('_id') or teacher.get('id') or '') if isinstance(teacher, dict) else ''
+                    if not teacher_id:
+                        continue
+                    key = (day, slot_number, teacher_id)
+                    if key in lab_faculty_time or (
+                        in_memory_bookings and (day, slot_number, teacher_id) in in_memory_bookings.get('teachers', set())
+                    ):
+                        t_name = teacher.get('name') or teacher_id
+                        return f"Lab faculty {t_name} double-booked at {day} slot {slot_number}"
+                    lab_faculty_time.add(key)
+
+                room = rooms[index] if index < len(rooms) else None
+                room_id = str(room.get('_id') or room.get('id') or room.get('roomNumber') or '') if isinstance(room, dict) else ''
+                if room_id:
+                    key = (day, slot_number, normalize_room_identifier(room_id))
+                    if key in lab_room_time or (
+                        in_memory_bookings and (day, slot_number, key[2]) in in_memory_bookings.get('rooms', set())
+                    ):
+                        r_name = (room.get('labName') or room.get('name') or room.get('roomNumber') or room_id) if isinstance(room, dict) else room_id
+                        return f"Lab room {r_name} double-booked at {day} slot {slot_number}"
+                    lab_room_time.add(key)
+
+    # 3. Check lab vs theory clashes (full-class lab overlap with theory, or theory teacher/room double-booked with a lab)
+    for entry in individual:
+        if entry['session'].get('type') == 'lab_group':
+            continue
+        day = entry['day']
+        slot_idx = entry['slot_idx']
+        duration = entry['session'].get('duration', 1)
+        div_name = entry['session'].get('division', 'DIV-A')
+
+        if any(
+            (day, slot_idx + offset) in full_class_lab_slots_by_division.get(div_name, set())
+            for offset in range(duration)
+        ):
+            return f"Theory session in {div_name} overlaps with full-class lab at ({day}, slot {slot_idx})"
+
+        teachers = entry.get('teacher', [])
+        teachers = teachers if isinstance(teachers, list) else [teachers]
+        rooms = entry.get('room', [])
+        rooms = rooms if isinstance(rooms, list) else [rooms]
+        for offset in range(duration):
+            slot_number = slot_idx + offset
+            for teacher in teachers:
+                teacher_id = str(teacher.get('_id') or teacher.get('id') or '') if isinstance(teacher, dict) else ''
+                if not teacher_id:
+                    continue
+                key = (day, slot_number, teacher_id)
+                if key in lab_faculty_time:
+                    t_name = teacher.get('name') or teacher_id
+                    return f"Faculty {t_name} double-booked between theory and lab at {day} slot {slot_number}"
+            for room in rooms:
+                room_id = str(room.get('_id') or room.get('id') or room.get('roomNumber') or '') if isinstance(room, dict) else ''
+                if not room_id:
+                    continue
+                key = (day, slot_number, normalize_room_identifier(room_id))
+                if key in lab_room_time:
+                    r_name = room.get('roomNumber') or room_id
+                    return f"Room {r_name} double-booked between theory and lab at {day} slot {slot_number}"
+
+    return None
+
+def has_hard_lab_conflicts(individual, in_memory_bookings=None, semester=1, start_time=None):
+    detail = get_hard_lab_conflict_detail(individual, in_memory_bookings, semester, start_time)
+    if detail:
+        print(f"[LAB_CONFLICT_CHECK] {detail}")
+        return True
+    return False
 
 def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_idx=0, semester=1, start_time=None, in_memory_bookings=None):
     global_start_idx, allowed_theory_indices, valid_lab_start_indices, saturday_valid_indices = get_semester_timing_config(semester, start_time)
@@ -651,9 +1146,27 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
     room_time = {}
     division_time = {}
     day_slots = {}
-    labs_per_day_count = {}
     batch_time = {}
-    batch_day_labs = {}
+    division_lab_slots = {}
+    division_lab_counts = {}
+    division_full_class_slots = {}
+    for entry in individual:
+        if entry['session'].get('type') != 'lab_group':
+            continue
+        div = entry['session'].get('division', 'DIV-A')
+        duration = entry['session'].get('duration', 1)
+        if div not in division_lab_slots:
+            division_lab_slots[div] = set()
+        division_lab_counts.setdefault(div, {})
+        for offset in range(duration):
+            slot_key = (entry['day'], entry['slot_idx'] + offset)
+            division_lab_slots[div].add(slot_key)
+            division_lab_counts[div][slot_key] = division_lab_counts[div].get(slot_key, 0) + 1
+            if any(
+                sub_session.get('batch') == 'Full Class'
+                for sub_session in entry['session'].get('sessions', [])
+            ):
+                division_full_class_slots.setdefault(div, set()).add(slot_key)
     
     for entry in individual:
         day, slot_idx = entry['day'], entry['slot_idx']
@@ -677,26 +1190,27 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
         if entry['session']['type'] == 'lab_group':
             if slot_idx not in valid_lab_start_indices:
                 conflicts += 100000
-            if div not in labs_per_day_count: labs_per_day_count[div] = {}
-            labs_per_day_count[div][day] = labs_per_day_count[div].get(day, 0) + 1
-            if labs_per_day_count[div][day] > 1:
-                conflicts += 50000
-
             # Batch double booking check & daily lab tracking per batch
             if 'sessions' in entry['session']:
                 for sub_session in entry['session']['sessions']:
                     b_name = sub_session.get('batch')
+                    if b_name and b_name != "Full Class" and any(
+                        (day, slot_idx + offset) in division_full_class_slots.get(div, set())
+                        for offset in range(duration)
+                    ):
+                        conflicts += 50000
                     if b_name and b_name != "Full Class":
                         full_batch_key = f"{div}_{b_name}"
-                        if full_batch_key not in batch_day_labs: batch_day_labs[full_batch_key] = {}
-                        batch_day_labs[full_batch_key][day] = batch_day_labs[full_batch_key].get(day, 0) + 1
-                        
                         for i in range(duration):
                             slot_key = f"{day}_{slot_idx + i}"
                             if full_batch_key not in batch_time: batch_time[full_batch_key] = set()
                             if slot_key in batch_time[full_batch_key]:
                                 conflicts += 50000
                             batch_time[full_batch_key].add(slot_key)
+                    elif b_name == "Full Class":
+                        for offset in range(duration):
+                            if division_lab_counts.get(div, {}).get((day, slot_idx + offset), 0) > 1:
+                                conflicts += 50000
 
         # Faculty & Room double booking check
         if entry['session']['type'] == 'lab_group':
@@ -734,6 +1248,9 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
                 slot_key = f"{day}_{slot_idx + i}"
                 if div not in division_time: division_time[div] = set()
                 if slot_key in division_time[div]:
+                    conflicts += 10000
+                # Batch labs allow theory for other batches; only penalize full-class lab overlap
+                if (day, slot_idx + i) in division_full_class_slots.get(div, set()):
                     conflicts += 10000
                 division_time[div].add(slot_key)
                 
@@ -775,12 +1292,6 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
                 if len(set(slots)) > MAX_DAILY_WORKING_HOURS + 2:
                     conflicts += 10
 
-    # Penalize same batch having more than 1 lab session on the same day
-    for b_key, days in batch_day_labs.items():
-        for day, count in days.items():
-            if count > 1:
-                conflicts += (count - 1) * 10000
-
     # Faculty Workload Excess Penalty Check
     for t_id, slots in faculty_time.items():
         max_allowed = faculty_max_workloads.get(t_id, 16.0)
@@ -817,7 +1328,7 @@ def mutate(individual, teachers, rooms, global_start_idx=0, mutation_rate=0.1, s
             
     return individual
 
-def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timings, faculty_max_workloads, global_start_idx=0, semester=1, entry_mode="dynamic", divisions_info=None, start_time=None, in_memory_bookings=None):
+def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timings, faculty_max_workloads, global_start_idx=0, semester=1, entry_mode="dynamic", divisions_info=None, start_time=None, in_memory_bookings=None, program="UG"):
     POPULATION_SIZE = 100 
     GENERATIONS = 300
 
@@ -828,7 +1339,7 @@ def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timi
         d_name = d.get('name', f'DIV-{idx}')
         div_room_map[d_name] = match_room_for_division(d, rooms, idx)
 
-    population = [create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings, global_start_idx, semester, entry_mode, divisions_info, start_time) for _ in range(POPULATION_SIZE)]
+    population = [create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings, global_start_idx, semester, entry_mode, divisions_info, start_time, program, in_memory_bookings) for _ in range(POPULATION_SIZE)]
     best_individual = None
     best_fitness = float('inf')
     for generation in range(GENERATIONS):
@@ -845,6 +1356,8 @@ def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timi
             child = mutate(child, teachers, rooms, global_start_idx, 0.1, semester, div_room_map, start_time)
             next_generation.append(child)
         population = next_generation
+    if best_individual:
+        best_individual = repair_individual_labs(best_individual, in_memory_bookings, semester, start_time)
     return best_individual
 
 def auto_schedule_electives(elective_groups, request, divs, global_start_idx, allowed_theory_indices, saturday_valid_indices, in_mem_bookings):
@@ -862,6 +1375,8 @@ def auto_schedule_electives(elective_groups, request, divs, global_start_idx, al
             reserved_slots_per_div[d_name] = set()
         for s_id, s_slots in sub_timings.items():
             for sl in s_slots:
+                if sl.get('batch'):
+                    continue
                 day = sl.get('day')
                 time_str = sl.get('time')
                 if day in DAYS_ORDER and time_str in SLOTS:
@@ -913,7 +1428,7 @@ def auto_schedule_electives(elective_groups, request, divs, global_start_idx, al
         first_div_fixed = request.fixedTimings.get(first_div, {})
         for s in group_subs:
             s_id = str(s.get('_id'))
-            if s_id in first_div_fixed and len(first_div_fixed[s_id]) > 0:
+            if any(not timing.get('batch') for timing in first_div_fixed.get(s_id, [])):
                 has_manual = True
                 break
 
@@ -1052,7 +1567,11 @@ def generate_timetable(request: GenerationRequest):
     
     for div in divs:
         div_name = div['name']
-        div_lab_subs = [sub for sub in request.subjects if sub.get("practicalHours", 0) > 0 and 'minor' not in sub.get('subjectName', '').lower()]
+        div_lab_subs = [
+            sub for sub in request.subjects
+            if (sub.get("practicalHours", 0) > 0 or sub.get("subjectType") == "lab")
+            and 'minor' not in sub.get('subjectName', '').lower()
+        ]
         
         full_class_labs = []
         regular_labs = []
@@ -1070,150 +1589,25 @@ def generate_timetable(request: GenerationRequest):
             else:
                 regular_labs.append(sub)
                 
-        # 1. Full-Class Labs (e.g. Maths Lab Sem 1 & 2, Sem 7 Major Project-I)
-        for sub in full_class_labs:
-            group_sessions = [{
-                "id": f"{div_name}_{sub.get('_id')}_full_lab",
-                "subject": sub,
-                "type": "lab",
-                "duration": 2,
-                "division": div_name,
-                "batch": "Full Class",
-                "num_batches": 1,
-                "assigned_lab": request.labsConfig[0] if request.labsConfig else {"id": 1, "name": "Lab 1", "capacity": 60}
-            }]
-            sessions.append({
-                "id": f"{div_name}_{sub.get('_id')}_full_group",
-                "type": "lab_group",
-                "duration": 2,
-                "division": div_name,
-                "sessions": group_sessions
-            })
-            
-        # 2. Regular Rotational Parallel Labs
-        div_letter = 'B' if 'B' in str(div_name).upper() else 'A'
-        if regular_labs:
-            is_pg = (getattr(request, 'program', 'UG') or 'UG').upper() == 'PG' and request.semester in [1, 2, 3, 4]
-            
-            if is_pg:
-                # PG Semesters 1-4: exactly ONE lab batch
-                batch_name = f"Batch {div_letter}1"
-                for idx, lab_sub in enumerate(regular_labs):
-                    phys_lab = request.labsConfig[idx % len(request.labsConfig)] if request.labsConfig else {"id": idx+1, "name": f"Lab {idx+1}", "capacity": 30}
-                    group_sessions = [{
-                        "id": f"{div_name}_{lab_sub.get('_id')}_b{batch_name}",
-                        "subject": lab_sub,
-                        "type": "lab",
-                        "duration": 2,
-                        "division": div_name,
-                        "batch": batch_name,
-                        "num_batches": 1,
-                        "assigned_lab": phys_lab
-                    }]
-                    sessions.append({
-                        "id": f"{div_name}_pg_lab_{lab_sub.get('_id')}_{batch_name}",
-                        "type": "lab_group",
-                        "duration": 2,
-                        "division": div_name,
-                        "sessions": group_sessions
-                    })
-            # When exactly 3 lab subjects exist in Sem 3, 4, 5, 6
-            elif request.semester in [3, 4, 5, 6] and len(regular_labs) == 3:
-                # Sort labs deterministically
-                sorted_labs = sorted(regular_labs, key=lambda s: str(s.get('subjectCode') or s.get('subjectName') or s.get('_id')))
-                batches = [f"{div_letter}1", f"{div_letter}2", f"{div_letter}3"]
-                
-                # 3 parallel slots, each running all 3 labs with different batches:
-                # Slot 1 -> A1: Lab1, A2: Lab2, A3: Lab3
-                # Slot 2 -> A1: Lab2, A2: Lab3, A3: Lab1
-                # Slot 3 -> A1: Lab3, A2: Lab1, A3: Lab2
-                for slot_idx in range(3):
-                    group_sessions = []
-                    for b_idx in range(3):
-                        lab_idx = (slot_idx + b_idx) % 3
-                        lab_sub = sorted_labs[lab_idx]
-                        phys_lab = request.labsConfig[lab_idx % len(request.labsConfig)] if request.labsConfig else {"id": lab_idx+1, "name": f"Lab {lab_idx+1}", "capacity": 30}
-                        group_sessions.append({
-                            "id": f"{div_name}_{lab_sub.get('_id')}_slot{slot_idx}_b{batches[b_idx]}",
-                            "subject": lab_sub,
-                            "type": "lab",
-                            "duration": 2,
-                            "division": div_name,
-                            "batch": batches[b_idx],
-                            "num_batches": 3,
-                            "assigned_lab": phys_lab
-                        })
-                    sessions.append({
-                        "id": f"{div_name}_rotational_lab_slot_{slot_idx}",
-                        "type": "lab_group",
-                        "duration": 2,
-                        "division": div_name,
-                        "sessions": group_sessions
-                    })
-            elif len(regular_labs) == 1:
-                # When only 1 regular lab exists (e.g. Sem 7 22UCSL701):
-                # Assign each batch to a separate slot so the same lab is never assigned to multiple batches at once
-                lab_sub = regular_labs[0]
-                batches = [f"{div_letter}1", f"{div_letter}2", f"{div_letter}3"] if request.semester in [3, 4, 5, 6, 7] else [f"Batch {div_letter}{i+1}" for i in range(2)]
-                for b_idx, b_name in enumerate(batches):
-                    phys_lab = request.labsConfig[0] if request.labsConfig else {"id": 1, "name": "Lab 1", "capacity": 30}
-                    group_sessions = [{
-                        "id": f"{div_name}_{lab_sub.get('_id')}_b{b_name}",
-                        "subject": lab_sub,
-                        "type": "lab",
-                        "duration": 2,
-                        "division": div_name,
-                        "batch": b_name,
-                        "num_batches": len(batches),
-                        "assigned_lab": phys_lab
-                    }]
-                    sessions.append({
-                        "id": f"{div_name}_lab_{lab_sub.get('_id')}_{b_name}",
-                        "type": "lab_group",
-                        "duration": 2,
-                        "division": div_name,
-                        "sessions": group_sessions
-                    })
-            else:
-                # Sem 1 & Sem 2 existing logic, or semesters without exactly 3 labs
-                if request.labsConfig and len(request.labsConfig) > 0:
-                    num_batches = min(len(request.labsConfig), 3)
-                    if num_batches < 2:
-                        num_batches = 2
-                else:
-                    num_batches = 2
-                batches = [f"Batch {div_letter}{i+1}" for i in range(num_batches)]
-                
-                num_blocks = max(len(regular_labs), num_batches)
-                for block_idx in range(num_blocks):
-                    group_sessions = []
-                    for b_idx in range(num_batches):
-                        lab_sub = regular_labs[(block_idx + b_idx) % len(regular_labs)]
-                        phys_lab = request.labsConfig[b_idx % len(request.labsConfig)] if request.labsConfig else {"id": b_idx+1, "name": f"Lab {b_idx+1}", "capacity": 30}
-                        group_sessions.append({
-                            "id": f"{div_name}_{lab_sub.get('_id')}_b{block_idx}_{b_idx}",
-                            "subject": lab_sub,
-                            "type": "lab",
-                            "duration": 2,
-                            "division": div_name,
-                            "batch": batches[b_idx],
-                            "num_batches": num_batches,
-                            "assigned_lab": phys_lab
-                        })
-                    sessions.append({
-                        "id": f"{div_name}_parallel_group_{block_idx}",
-                        "type": "lab_group",
-                        "duration": 2,
-                        "division": div_name,
-                        "sessions": group_sessions
-                    })
+        div_match = re.search(r'([A-Za-z])', str(div_name).replace('DIV', '').replace('div', '').replace('Section', '').replace('section', ''))
+        div_letter = div_match.group(1).upper() if div_match else ('B' if 'B' in str(div_name).upper() else 'A')
+        for lab_subject in full_class_labs + regular_labs:
+            sessions.extend(build_lab_group_sessions(
+                div_name,
+                div_letter,
+                lab_subject,
+                request.semester,
+                getattr(request, 'program', 'UG'),
+                request.labsConfig,
+                request.fixedTimings
+            ))
 
         # Theory and Elective subjects
         theory_subs = [
             s for s in request.subjects 
             if (s.get("lectureHours", 0) + s.get("tutorialHours", 0) > 0) 
             or ('minor' in s.get('subjectName', '').lower()) 
-            or (s.get("practicalHours", 0) == 0)
+            or (s.get("practicalHours", 0) == 0 and s.get("subjectType") != "lab")
         ]
         
         compulsory_subs = []
@@ -1270,6 +1664,16 @@ def generate_timetable(request: GenerationRequest):
     # Auto-schedule electives (e.g. Program Electives in Sem 5 & 6, or unpinned electives)
     all_elective_groups = {}
     for sub in request.subjects:
+        has_theory_sessions = (
+            sub.get("lectureHours", 0) + sub.get("tutorialHours", 0) > 0
+            or (
+                sub.get("practicalHours", 0) == 0
+                and sub.get("subjectType") != "lab"
+            )
+            or 'minor' in sub.get('subjectName', '').lower()
+        )
+        if not has_theory_sessions:
+            continue
         cat = get_subject_category(sub)
         if cat != 'Compulsory Subject':
             if cat not in all_elective_groups:
@@ -1278,9 +1682,40 @@ def generate_timetable(request: GenerationRequest):
 
     auto_schedule_electives(all_elective_groups, request, divs, global_start_idx, allowed_theory_indices, saturday_valid_indices, in_mem_bookings)
 
-    best_individual = run_genetic_algorithm(sessions, request.teachers, request.facultyMapping, request.rooms, request.fixedTimings, request.facultyMaxWorkloads, global_start_idx, request.semester, request.entryMode, divs, req_start_time, in_mem_bookings)
+    best_individual = run_genetic_algorithm(
+        sessions,
+        request.teachers,
+        request.facultyMapping,
+        request.rooms,
+        request.fixedTimings,
+        request.facultyMaxWorkloads,
+        global_start_idx,
+        request.semester,
+        request.entryMode,
+        divs,
+        req_start_time,
+        in_mem_bookings,
+        getattr(request, 'program', 'UG')
+    )
     pack_individual(best_individual, global_start_idx, request.semester, req_start_time)
     best_fitness = calculate_fitness(best_individual, request.teachers, request.facultyMaxWorkloads, global_start_idx, request.semester, req_start_time, in_mem_bookings)
+    expected_lab_sessions = sum(1 for session in sessions if session.get('type') == 'lab_group')
+    scheduled_lab_sessions = sum(
+        1 for entry in best_individual if entry.get('session', {}).get('type') == 'lab_group'
+    )
+    if scheduled_lab_sessions != expected_lab_sessions:
+        raise HTTPException(
+            status_code=422,
+            detail='Unable to schedule every lab session with the selected batch, faculty, room, and timing constraints'
+        )
+    best_individual = repair_individual_labs(best_individual, in_mem_bookings, request.semester, req_start_time)
+    pack_individual(best_individual, global_start_idx, request.semester, req_start_time)
+    lab_clash_detail = get_hard_lab_conflict_detail(best_individual, in_mem_bookings, request.semester, req_start_time)
+    if lab_clash_detail:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Generated labs contain a faculty, room, batch, or division clash: {lab_clash_detail}'
+        )
     
     matrix = {}
     raw_schedules = {div['name']: [] for div in divs}
@@ -1330,44 +1765,114 @@ def generate_timetable(request: GenerationRequest):
                     lab_display_parts.append(f"{s_code} ({b_name})")
                 else:
                     lab_display_parts.append(s_code)
+                faculty_for_batch = entry.get('faculty', [])[idx]
+                selected_assistant_ids = {
+                    str(assistant_id)
+                    for assistant_id in sub_session.get('assigned_faculty', [])
+                    if assistant_id
+                }
+                raw_lab_assistants = [
+                    {"_id": str(f.get('_id') or f.get('id')), "name": f.get('name') or f.get('inst') or 'Faculty'}
+                    for f in faculty_for_batch
+                    if f and str(f.get('_id') or f.get('id')) in selected_assistant_ids
+                ]
+                assigned_lab_faculty_id = str(sub_session.get('assigned_lab_faculty') or '')
+                raw_lab_faculty = next((
+                    {"_id": str(f.get('_id') or f.get('id')), "name": f.get('name') or f.get('inst') or 'Faculty'}
+                    for f in faculty_for_batch
+                    if f and str(f.get('_id') or f.get('id')) == assigned_lab_faculty_id
+                ), None)
                 
                 batch_details.append({
                     "batchName": b_name if b_name != "Full Class" else None,
                     "subject": sub_session['subject'],
-                    "faculty": fac_list,
-                    "room": r
+                    "faculty": faculty_for_batch,
+                    "room": r,
+                    "labFaculty": raw_lab_faculty,
+                    "labAssistants": raw_lab_assistants
                 })
 
                 end_slot_time = LAB_END_TIMES.get(entry['slot_idx'], "16:30")
-                
+                raw_faculty = [
+                    {"_id": str(f.get('_id') or f.get('id')), "name": f.get('name') or f.get('inst') or 'Faculty'}
+                    for f in faculty_for_batch if f and (f.get('_id') or f.get('id'))
+                ]
                 raw_schedules[div_name].append({
                     "day": day,
                     "startTime": slot,
                     "endTime": end_slot_time,
+                    "type": "lab",
                     "subject": {
                         "_id": str(sub_session['subject'].get('_id') or sub_session['subject'].get('id')),
                         "subjectName": s_name,
                         "subjectCode": s_code
                     },
-                    "faculty": [{"_id": str(f.get('_id') or f.get('id')), "name": f.get('name') or f.get('inst') or 'Faculty'} for f in fac_list if f and (f.get('_id') or f.get('id'))],
-                    "room": {"_id": str(r.get('_id') or r.get('id', '')), "roomNumber": r.get('roomNumber') or r.get('name') or 'Lab'} if r else None,
+                    "faculty": raw_faculty,
+                    "room": {
+                        "_id": str(r.get('_id') or r.get('id', '')),
+                        "roomNumber": r.get('roomNumber') or r.get('labName') or r.get('name') or 'Lab',
+                        "labName": r.get('labName') or r.get('roomNumber') or r.get('name') or 'Lab'
+                    } if r else None,
+                    "labRoom": {
+                        "_id": str(r.get('_id') or r.get('id', '')),
+                        "roomNumber": r.get('roomNumber') or r.get('labName') or r.get('name') or 'Lab'
+                    } if r else None,
+                    "labAssistants": raw_lab_assistants,
+                    "labFaculty": raw_lab_faculty,
                     "batch": {"batchName": b_name} if b_name and b_name != "Full Class" else None
                 })
                 
             end_slot_time = LAB_END_TIMES.get(entry['slot_idx'], "16:30")
 
-            if matrix[div_name]['days'][day][slot] is None:
+            cell = matrix[div_name]['days'][day][slot]
+            if cell is None:
                 matrix[div_name]['days'][day][slot] = {
-                    "subject": { "subjectCode": " / ".join(sub_codes), "subjectName": entry['session']['sessions'][0]['subject'].get('subjectName') },
-                    "faculty": entry['teacher'],
+                    "subject": {
+                        "subjectCode": " / ".join(sub_codes),
+                        "subjectName": " / ".join(
+                            batch["subject"].get("subjectName") or batch["subject"].get("subjectCode") or "Lab"
+                            for batch in batch_details
+                        )
+                    },
+                    "displayLabel": " / ".join(lab_display_parts),
+                    "faculty": entry.get('faculty', []),
                     "room": entry['room'],
                     "type": "lab",
                     "duration": 2,
                     "startTime": slot,
                     "endTime": end_slot_time,
-                    "batch": {"batchName": " & ".join(batches) if batches else "Full Class"},
+                    "batch": {"batchName": " / ".join(batches) if batches else "Full Class"},
                     "batches": batch_details
                 }
+            elif cell.get('type') == 'lab':
+                # Merge simultaneous lab allocations into the same cell
+                existing_codes = cell['subject'].get('subjectCode', '')
+                new_codes = [c for c in sub_codes if c and c not in existing_codes]
+                if new_codes:
+                    cell['subject']['subjectCode'] = f"{existing_codes} / {' / '.join(new_codes)}" if existing_codes else " / ".join(new_codes)
+
+                existing_names = cell['subject'].get('subjectName', '')
+                new_names = [
+                    batch["subject"].get("subjectName") or batch["subject"].get("subjectCode") or "Lab"
+                    for batch in batch_details
+                    if (batch["subject"].get("subjectName") or batch["subject"].get("subjectCode") or "Lab") not in existing_names
+                ]
+                if new_names:
+                    cell['subject']['subjectName'] = f"{existing_names} / {' / '.join(new_names)}" if existing_names else " / ".join(new_names)
+
+                existing_batches = cell.get('batch', {}).get('batchName', '')
+                new_batches = [b for b in batches if b and b not in existing_batches]
+                if new_batches:
+                    cell['batch']['batchName'] = f"{existing_batches} / {' / '.join(new_batches)}" if existing_batches else " / ".join(new_batches)
+
+                existing_display = cell.get('displayLabel', '')
+                new_display = [d for d in lab_display_parts if d and d not in existing_display]
+                if new_display:
+                    cell['displayLabel'] = f"{existing_display} / {' / '.join(new_display)}" if existing_display else " / ".join(new_display)
+
+                cell.setdefault('batches', []).extend(batch_details)
+                cell.setdefault('faculty', []).extend(entry.get('faculty', []))
+                cell.setdefault('room', []).extend(entry['room'] if isinstance(entry['room'], list) else [entry['room']])
             
             if entry['slot_idx'] + 1 < len(SLOTS):
                 next_slot = SLOTS[entry['slot_idx'] + 1]
@@ -1403,6 +1908,7 @@ def generate_timetable(request: GenerationRequest):
                     "day": day,
                     "startTime": slot,
                     "endTime": end_slot_time,
+                    "type": "elective",
                     "subject": {
                         "_id": str(sub.get('_id') or sub.get('id')),
                         "subjectName": s_name,
@@ -1448,6 +1954,7 @@ def generate_timetable(request: GenerationRequest):
                 "day": day,
                 "startTime": slot,
                 "endTime": end_slot_time,
+                "type": entry['session']['type'],
                 "subject": {
                     "_id": str(entry['session']['subject'].get('_id')),
                     "subjectName": entry['session']['subject'].get('subjectName'),

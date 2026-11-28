@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import toast from 'react-hot-toast';
 import { FiPlus, FiEdit2, FiTrash2, FiSearch, FiBookOpen, FiX, FiCheck } from 'react-icons/fi';
@@ -44,17 +44,14 @@ const Subjects = () => {
     lectureHours: 3,
     tutorialHours: 0,
     practicalHours: 0,
+    numberOfBatches: 1,
     elective: false,
     subjectCategory: 'Compulsory Subject',
     isFullClassLab: false,
     program: 'UG'
   });
 
-  useEffect(() => {
-    fetchSubjects(activeProgram);
-  }, [activeProgram]);
-
-  const fetchSubjects = async (prog = activeProgram) => {
+  const fetchSubjects = useCallback(async (prog = activeProgram) => {
     setLoading(true);
     try {
       const res = await api.get('/subjects', { params: { program: prog } });
@@ -65,7 +62,11 @@ const Subjects = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [activeProgram]);
+
+  useEffect(() => {
+    fetchSubjects(activeProgram);
+  }, [activeProgram, fetchSubjects]);
 
   const handleProgramChange = (prog) => {
     if (prog === activeProgram) return;
@@ -92,6 +93,7 @@ const Subjects = () => {
       lectureHours: 3,
       tutorialHours: 0,
       practicalHours: 0,
+      numberOfBatches: 1,
       elective: false,
       subjectCategory: 'Compulsory Subject',
       isFullClassLab: false,
@@ -114,6 +116,7 @@ const Subjects = () => {
       lectureHours: sub.lectureHours || 0,
       tutorialHours: sub.tutorialHours || 0,
       practicalHours: sub.practicalHours || 0,
+      numberOfBatches: sub.numberOfBatches || 1,
       elective: resolvedCategory !== 'Compulsory Subject',
       subjectCategory: resolvedCategory,
       isFullClassLab: Boolean(sub.isFullClassLab),
@@ -135,12 +138,44 @@ const Subjects = () => {
     }
   };
 
+  const saveBatchCount = async (subject, count) => {
+    try {
+      const payload = {
+        subjectCode: subject.subjectCode,
+        subjectName: subject.subjectName,
+        semester: subject.semester,
+        department: subject.department,
+        branch: subject.branch || 'CSE',
+        subjectType: subject.subjectType,
+        credits: subject.credits,
+        lectureHours: subject.lectureHours || 0,
+        tutorialHours: subject.tutorialHours || 0,
+        practicalHours: subject.practicalHours || 0,
+        numberOfBatches: Math.max(1, Number(count) || 1),
+        subjectCategory: subject.subjectCategory || 'Compulsory Subject',
+        elective: Boolean(subject.elective),
+        isFullClassLab: Boolean(subject.isFullClassLab),
+        program: subject.program || activeProgram
+      };
+      const res = await api.put(`/subjects/${subject._id}`, payload);
+      setSubjects(prev => prev.map(item => item._id === subject._id ? res.data.data : item));
+      toast.success('Lab batch count updated');
+    } catch (err) {
+      console.error('Batch count update error:', err);
+      toast.error(err.response?.data?.errors?.[0]?.msg || err.response?.data?.error || 'Failed to update batch count');
+    }
+  };
+
   const handleCategoryChange = (category) => {
     setFormData(prev => ({
       ...prev,
       subjectCategory: category,
       elective: category !== 'Compulsory Subject'
     }));
+  };
+
+  const handleBatchCountChange = (count) => {
+    setFormData(prev => ({ ...prev, numberOfBatches: Math.max(1, Number(count) || 1) }));
   };
 
   const handleTypeChange = (newType) => {
@@ -161,7 +196,12 @@ const Subjects = () => {
         subjectCategory: isElec && prev.subjectCategory === 'Compulsory Subject' ? 'Elective 1' : prev.subjectCategory,
         elective: isElec ? true : prev.elective,
         lectureHours: l,
-        practicalHours: p
+        practicalHours: p,
+        numberOfBatches: newType === 'lab'
+          ? ((prev.subjectType === 'lab' || Number(prev.practicalHours) > 0)
+            ? prev.numberOfBatches
+            : 1)
+          : prev.numberOfBatches
       };
     });
   };
@@ -186,6 +226,9 @@ const Subjects = () => {
         lectureHours: Number(formData.lectureHours) || 0,
         tutorialHours: Number(formData.tutorialHours) || 0,
         practicalHours: Number(formData.practicalHours) || 0,
+        ...((formData.subjectType === 'lab' || Number(formData.practicalHours) > 0)
+          ? { numberOfBatches: Number(formData.numberOfBatches) || 1 }
+          : {}),
         subjectCategory: formData.subjectCategory || (isElective ? 'Elective 1' : 'Compulsory Subject'),
         elective: Boolean(isElective),
         isFullClassLab: Boolean(formData.isFullClassLab),
@@ -294,41 +337,22 @@ const Subjects = () => {
         {/* Filters Row: Semesters & Departments */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
           {/* Semester Pills */}
-          {activeProgram === 'UG' ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-bold text-gray-400 mr-1">Semester:</span>
-              {['All', 1, 2, 3, 4, 5, 6, 7, 8].map(sem => (
-                <button
-                  key={sem}
-                  onClick={() => setSelectedSemFilter(sem.toString())}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                    selectedSemFilter === sem.toString()
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                  }`}
-                >
-                  {sem === 'All' ? 'All Sems' : `S${sem}`}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold text-gray-400 mr-1">Semester:</span>
-              {[1, 2, 3, 4].map(sem => (
-                <button
-                  key={sem}
-                  onClick={() => setSelectedSemFilter(sem.toString())}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all ${
-                    selectedSemFilter === sem.toString()
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                  }`}
-                >
-                  Sem {sem}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-bold text-gray-400 mr-1">Semester:</span>
+            {['All', ...Array.from({ length: activeProgram === 'PG' ? 4 : 8 }, (_, index) => index + 1)].map(sem => (
+              <button
+                key={sem}
+                onClick={() => setSelectedSemFilter(sem.toString())}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
+                  selectedSemFilter === sem.toString()
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                }`}
+              >
+                {sem === 'All' ? 'All Sems' : `S${sem}`}
+              </button>
+            ))}
+          </div>
 
           {/* Department Filter */}
           <div className="flex items-center gap-2">
@@ -358,6 +382,7 @@ const Subjects = () => {
                 <th className="px-6 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-center">Sem</th>
                 <th className="px-6 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-center">Type</th>
                 <th className="px-6 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-center">Hours (L-T-P)</th>
+                <th className="px-3 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-center">Batches</th>
                 <th className="px-6 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-center">Credits</th>
                 <th className="px-6 py-3.5 text-xs font-bold text-gray-500 uppercase tracking-wider text-right">Actions</th>
               </tr>
@@ -365,13 +390,13 @@ const Subjects = () => {
             <tbody className="divide-y divide-gray-100">
               {loading ? (
                 <tr>
-                  <td colSpan="7" className="px-6 py-12 text-center text-gray-400 font-medium animate-pulse">
+                  <td colSpan="8" className="px-6 py-12 text-center text-gray-400 font-medium animate-pulse">
                     Fetching subjects curriculum...
                   </td>
                 </tr>
               ) : filteredSubjects.length === 0 ? (
                 <tr>
-                  <td colSpan="7" className="px-6 py-12 text-center text-gray-400 font-medium">
+                  <td colSpan="8" className="px-6 py-12 text-center text-gray-400 font-medium">
                     No subjects found matching your filter criteria.
                   </td>
                 </tr>
@@ -426,6 +451,39 @@ const Subjects = () => {
                     </td>
                     <td className="px-6 py-4 text-center text-xs font-semibold text-gray-600">
                       {sub.lectureHours || 0} - {sub.tutorialHours || 0} - {sub.practicalHours || 0}
+                    </td>
+                    <td className="px-2 py-4 text-center">
+                      {(sub.subjectType === 'lab' || (sub.practicalHours || 0) > 0) ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => saveBatchCount(sub, Math.max(1, Number(sub.numberOfBatches || 1) - 1))}
+                            disabled={Number(sub.numberOfBatches || 1) <= 1}
+                            aria-label={`Remove a batch from ${sub.subjectName}`}
+                            className="w-6 h-6 rounded border border-gray-200 text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                          >
+                            −
+                          </button>
+                          <select
+                            aria-label={`Number of batches for ${sub.subjectName}`}
+                            value={sub.numberOfBatches || 1}
+                            onChange={e => saveBatchCount(sub, e.target.value)}
+                            className="w-14 p-1 bg-gray-50 border border-gray-200 rounded text-xs font-semibold text-gray-700 outline-none focus:border-blue-500"
+                          >
+                            {Array.from({ length: Number(sub.numberOfBatches || 1) }, (_, index) => index + 1).map(count => (
+                              <option key={count} value={count}>{count}</option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => saveBatchCount(sub, Number(sub.numberOfBatches || 1) + 1)}
+                            aria-label={`Add a batch to ${sub.subjectName}`}
+                            className="w-6 h-6 rounded border border-blue-200 text-blue-700 hover:bg-blue-50 font-bold"
+                          >
+                            +
+                          </button>
+                        </div>
+                      ) : <span className="text-gray-300">—</span>}
                     </td>
                     <td className="px-6 py-4 text-center">
                       <span className="text-xs font-extrabold text-blue-900 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
@@ -531,9 +589,13 @@ const Subjects = () => {
                   <select
                     className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm font-medium outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
                     value={formData.semester}
-                    onChange={(e) => setFormData({ ...formData, semester: Number(e.target.value) })}
+                    onChange={(e) => setFormData({
+                      ...formData,
+                      semester: Number(e.target.value),
+                      numberOfBatches: formData.numberOfBatches
+                    })}
                   >
-                    {(activeProgram === 'PG' ? [1, 2, 3, 4] : [1, 2, 3, 4, 5, 6, 7, 8]).map(s => (
+                    {Array.from({ length: activeProgram === 'PG' ? 4 : 8 }, (_, index) => index + 1).map(s => (
                       <option key={s} value={s}>Semester {s}</option>
                     ))}
                   </select>
@@ -612,6 +674,45 @@ const Subjects = () => {
                   </div>
                 </div>
               </div>
+
+              {(formData.subjectType === 'lab' || Number(formData.practicalHours) > 0) && (
+                <div>
+                  <label className="block text-xs font-bold text-gray-600 uppercase mb-1.5">
+                    Number of Batches
+                  </label>
+                  <select
+                    className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm font-medium outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
+                    value={formData.numberOfBatches}
+                    onChange={(e) => setFormData({ ...formData, numberOfBatches: Number(e.target.value) })}
+                  >
+                    {Array.from({ length: Number(formData.numberOfBatches) || 1 }, (_, index) => index + 1).map(count => (
+                      <option key={count} value={count}>{count} {count === 1 ? 'batch' : 'batches'}</option>
+                    ))}
+                  </select>
+                  <div className="mt-2 flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-gray-500">
+                      {Array.from({ length: Number(formData.numberOfBatches) || 1 }, (_, index) => `A${index + 1}`).join(', ')}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleBatchCountChange(Number(formData.numberOfBatches) + 1)}
+                        className="text-[11px] font-bold text-blue-700 hover:text-blue-900"
+                      >
+                        + Add Batch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleBatchCountChange(Number(formData.numberOfBatches) - 1)}
+                        disabled={Number(formData.numberOfBatches) <= 1}
+                        className="text-[11px] font-bold text-gray-500 hover:text-gray-700 disabled:opacity-40"
+                      >
+                        Remove Batch
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Subject Category Dropdown */}
               <div className="pt-2 border-t border-gray-100">
