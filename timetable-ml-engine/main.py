@@ -162,43 +162,61 @@ def build_lab_group_sessions(division_name, division_letter, subject, semester, 
             if normalize_batch_identifier(timing.get('batch')) == normalize_batch_identifier(batch_name)
         ), {})
         selected_room_id = str(batch_timing.get('labRoom') or '')
+        selected_norm = normalize_room_identifier(selected_room_id)
         lab_room = next((
             lab for lab in labs_config
-            if selected_room_id and selected_room_id in {
-                str(lab.get('_id') or ''), str(lab.get('id') or '')
-            }
+            if selected_room_id and (
+                selected_room_id in {str(lab.get('_id') or ''), str(lab.get('id') or '')}
+                or (selected_norm and selected_norm in {
+                    normalize_room_identifier(lab.get('_id')),
+                    normalize_room_identifier(lab.get('id')),
+                    normalize_room_identifier(lab.get('labName')),
+                    normalize_room_identifier(lab.get('name')),
+                    normalize_room_identifier(lab.get('roomNumber')),
+                })
+            )
         ), None)
         if lab_room is None:
-            # Match lab room based on subject keywords or supported subjects
+            # Match lab room based on subject domain keywords first, then supported subjects
             subj_n = (subject.get('subjectName') or '').lower()
-            subj_c = str(subject.get('subjectCode') or '').upper()
-            matched_lab = None
+            subj_c = str(subject.get('subjectCode') or '').lower()
+            matching_domain_labs = []
             for lab in labs_config:
-                l_name = (lab.get('name') or lab.get('labName') or '').lower()
-                supp = [str(x) for x in lab.get('supportedSubjects', [])]
-                if str(subject.get('_id')) in supp or subj_c in supp:
-                    matched_lab = lab
-                    break
-                if ('chem' in subj_n or 'chem' in subj_c.lower()) and 'chem' in l_name:
-                    matched_lab = lab
-                    break
-                if ('c prog' in subj_n or 'comput' in subj_n or 'plc' in subj_c.lower() or 'pop' in subj_c.lower() or 'cp' in subj_c.lower()) and ('comput' in l_name or 'cp' in l_name or 'prog' in l_name or 'cc' in l_name):
-                    matched_lab = lab
-                    break
-                if ('math' in subj_n or 'math' in subj_c.lower()) and 'math' in l_name:
-                    matched_lab = lab
-                    break
-                if ('physic' in subj_n or 'phy' in subj_c.lower()) and 'physic' in l_name:
-                    matched_lab = lab
-                    break
-            if matched_lab:
-                lab_room = matched_lab
+                l_name = (lab.get('name') or lab.get('labName') or lab.get('roomNumber') or '').lower()
+                is_match = False
+                if ('chem' in subj_n or 'chem' in subj_c) and 'chem' in l_name:
+                    is_match = True
+                elif any(k in subj_n or k in subj_c for k in ['c prog', 'comput', 'plc', 'pop', 'cp', 'cs', 'data struct', 'algorithm', 'web', 'python', 'java', 'cloud']) and any(k in l_name for k in ['cs', 'comput', 'cp', 'prog', 'cc', 'it', 'software', 'network']):
+                    is_match = True
+                elif ('math' in subj_n or 'math' in subj_c) and 'math' in l_name:
+                    is_match = True
+                elif ('physic' in subj_n or 'phy' in subj_c) and 'physic' in l_name:
+                    is_match = True
+                elif ('mech' in subj_n or 'mech' in subj_c) and 'mech' in l_name:
+                    is_match = True
+                elif ('civil' in subj_n or 'civil' in subj_c) and 'civil' in l_name:
+                    is_match = True
+                elif any(k in subj_n or k in subj_c for k in ['elec', 'eee', 'ece']) and any(k in l_name for k in ['elec', 'eee', 'ece', 'circuit']):
+                    is_match = True
+
+                if is_match:
+                    matching_domain_labs.append(lab)
+
+            if matching_domain_labs:
+                lab_room = matching_domain_labs[batch_index % len(matching_domain_labs)]
             else:
-                lab_room = labs_config[batch_index % len(labs_config)] if labs_config else {
-                    "id": batch_index + 1,
-                    "name": f"Lab {batch_index + 1}",
-                    "capacity": 30
-                }
+                for lab in labs_config:
+                    supp = [str(x) for x in lab.get('supportedSubjects', [])]
+                    if str(subject.get('_id')) in supp or subj_c.upper() in supp:
+                        matching_domain_labs.append(lab)
+                if matching_domain_labs:
+                    lab_room = matching_domain_labs[batch_index % len(matching_domain_labs)]
+                else:
+                    lab_room = labs_config[batch_index % len(labs_config)] if labs_config else {
+                        "id": batch_index + 1,
+                        "name": f"Lab {batch_index + 1}",
+                        "capacity": 30
+                    }
         lab_session = {
             "id": f"{division_name}_{subject.get('_id')}_{batch_name}",
             "subject": subject,
@@ -952,7 +970,7 @@ def repair_individual_labs(individual, in_mem_bookings=None, semester=1, start_t
                             if t_id: other_faculty_time.add((o_day, s_num, t_id))
 
                         rm = o_rooms[idx] if idx < len(o_rooms) else None
-                        r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or '') if isinstance(rm, dict) else ''
+                        r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or rm.get('labName') or '') if isinstance(rm, dict) else ''
                         if r_id: other_room_time.add((o_day, s_num, normalize_room_identifier(r_id)))
 
         cur_day = entry['day']
@@ -981,7 +999,7 @@ def repair_individual_labs(individual, in_mem_bookings=None, semester=1, start_t
 
                 rooms = entry.get('room', [])
                 for rm in rooms:
-                    r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or '') if isinstance(rm, dict) else ''
+                    r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or rm.get('labName') or '') if isinstance(rm, dict) else ''
                     if r_id and (day, slot_num, normalize_room_identifier(r_id)) in other_room_time:
                         return True
             return False
@@ -1004,6 +1022,9 @@ def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1
     lab_faculty_time = set()
     lab_room_time = set()
     lab_batch_time = set()
+    lab_batch_meta = {}
+    lab_faculty_meta = {}
+    lab_room_meta = {}
     _, _, _, saturday_valid_indices = get_semester_timing_config(semester, start_time)
     lab_slots_by_division = {}
     lab_count_by_division = {}
@@ -1043,6 +1064,7 @@ def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1
         slot_idx = entry['slot_idx']
         duration = entry['session'].get('duration', 1)
         div_name = entry['session'].get('division', 'DIV-A')
+        is_fixed = entry.get('fixed', False)
 
         for offset in range(duration):
             slot_number = slot_idx + offset
@@ -1056,13 +1078,19 @@ def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1
         rooms = entry.get('room', [])
         for index, sub_session in enumerate(sessions):
             batch = sub_session.get('batch')
+            sub_obj = sub_session.get('subject') or {}
+            sub_code = str(sub_obj.get('subjectCode') or sub_obj.get('code') or 'Lab')
+            sub_name = str(sub_obj.get('subjectName') or sub_code)
+
             for offset in range(duration):
                 slot_number = slot_idx + offset
                 if batch and batch != 'Full Class':
                     key = (div_name, batch, day, slot_number)
                     if key in lab_batch_time:
-                        return f"Batch {batch} in {div_name} double-booked at {day} slot {slot_number}"
+                        prev = lab_batch_meta.get(key, {})
+                        return f"Batch {batch} in {div_name} double-booked at {day} slot {slot_number} between Session 1 [{prev.get('subjectCode', '')}] and Session 2 [{sub_code}]"
                     lab_batch_time.add(key)
+                    lab_batch_meta[key] = {'subjectCode': sub_code}
                     if (div_name, day, slot_number) in full_class_slots:
                         return f"Batch {batch} in {div_name} overlaps with full-class lab at {day} slot {slot_number}"
 
@@ -1073,23 +1101,43 @@ def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1
                     if not teacher_id:
                         continue
                     key = (day, slot_number, teacher_id)
-                    if key in lab_faculty_time or (
-                        in_memory_bookings and (day, slot_number, teacher_id) in in_memory_bookings.get('teachers', set())
-                    ):
-                        t_name = teacher.get('name') or teacher_id
-                        return f"Lab faculty {t_name} double-booked at {day} slot {slot_number}"
+                    t_name = teacher.get('name') or teacher_id
+                    curr_desc = f"{div_name} {sub_code} {batch}"
+                    if key in lab_faculty_time:
+                        prev = lab_faculty_meta.get(key, {})
+                        prev_desc = f"{prev.get('division', '')} {prev.get('subjectCode', '')} {prev.get('batch', '')}"
+                        return f"Lab faculty {t_name} double-booked at {day} slot {slot_number} between Session 1 [{prev_desc}] and Session 2 [{curr_desc}]"
+                    if in_memory_bookings and (day, slot_number, teacher_id) in in_memory_bookings.get('teachers', set()):
+                        return f"Lab faculty {t_name} double-booked at {day} slot {slot_number} between Session [{curr_desc}] and external in-memory schedule from another semester/division"
                     lab_faculty_time.add(key)
+                    lab_faculty_meta[key] = {
+                        'division': div_name,
+                        'subjectCode': sub_code,
+                        'batch': batch
+                    }
 
                 room = rooms[index] if index < len(rooms) else None
-                room_id = str(room.get('_id') or room.get('id') or room.get('roomNumber') or '') if isinstance(room, dict) else ''
+                room_id = str(room.get('_id') or room.get('id') or room.get('roomNumber') or room.get('labName') or '') if isinstance(room, dict) else ''
                 if room_id:
-                    key = (day, slot_number, normalize_room_identifier(room_id))
-                    if key in lab_room_time or (
-                        in_memory_bookings and (day, slot_number, key[2]) in in_memory_bookings.get('rooms', set())
-                    ):
-                        r_name = (room.get('labName') or room.get('name') or room.get('roomNumber') or room_id) if isinstance(room, dict) else room_id
-                        return f"Lab room {r_name} double-booked at {day} slot {slot_number}"
+                    norm_r = normalize_room_identifier(room_id)
+                    key = (day, slot_number, norm_r)
+                    r_name = (room.get('labName') or room.get('name') or room.get('roomNumber') or room_id) if isinstance(room, dict) else room_id
+                    curr_desc = f"{div_name} {sub_code} {batch} (fixed={is_fixed})"
+                    if key in lab_room_time:
+                        prev = lab_room_meta.get(key, {})
+                        prev_desc = f"{prev.get('division', '')} {prev.get('subjectCode', '')} {prev.get('batch', '')} (fixed={prev.get('fixed', False)})"
+                        return f"Lab room {r_name} double-booked at {day} slot {slot_number} between Session 1 [{prev_desc}] and Session 2 [{curr_desc}]"
+                    if in_memory_bookings and (day, slot_number, norm_r) in in_memory_bookings.get('rooms', set()):
+                        return f"Lab room {r_name} double-booked at {day} slot {slot_number} between Session [{curr_desc}] and external in-memory schedule from another semester/division"
                     lab_room_time.add(key)
+                    lab_room_meta[key] = {
+                        'division': div_name,
+                        'subjectCode': sub_code,
+                        'subjectName': sub_name,
+                        'batch': batch,
+                        'fixed': is_fixed,
+                        'roomName': r_name
+                    }
 
     # 3. Check lab vs theory clashes (full-class lab overlap with theory, or theory teacher/room double-booked with a lab)
     for entry in individual:
@@ -1223,21 +1271,22 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
                             for i in range(duration):
                                 slot_key = f"{day}_{slot_idx + i}"
                                 if t_id not in faculty_time: faculty_time[t_id] = {}
-                                if slot_key in faculty_time[t_id]: conflicts += 5000
+                                if slot_key in faculty_time[t_id]: conflicts += 50000
                                 faculty_time[t_id][slot_key] = 'lab'
                                 if in_memory_bookings and (day, slot_idx + i, t_id) in in_memory_bookings.get('teachers', set()):
-                                    conflicts += 20000
+                                    conflicts += 50000
             for rm in (entry['room'] if isinstance(entry['room'], list) else [entry['room']]):
                 if rm and isinstance(rm, dict):
-                    r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or '')
+                    r_id = str(rm.get('_id') or rm.get('id') or rm.get('roomNumber') or rm.get('labName') or '')
                     if r_id:
+                        norm_r = normalize_room_identifier(r_id)
                         for i in range(duration):
                             slot_key = f"{day}_{slot_idx + i}"
-                            if r_id not in room_time: room_time[r_id] = {}
-                            if slot_key in room_time[r_id]: conflicts += 10000
-                            room_time[r_id][slot_key] = 'lab'
-                            if in_memory_bookings and (day, slot_idx + i, normalize_room_identifier(r_id)) in in_memory_bookings.get('rooms', set()):
-                                conflicts += 30000
+                            if norm_r not in room_time: room_time[norm_r] = {}
+                            if slot_key in room_time[norm_r]: conflicts += 50000
+                            room_time[norm_r][slot_key] = 'lab'
+                            if in_memory_bookings and (day, slot_idx + i, norm_r) in in_memory_bookings.get('rooms', set()):
+                                conflicts += 50000
         else:
             faculties = entry['teacher'] if isinstance(entry['teacher'], list) else [entry['teacher']]
             rooms_assigned = entry['room'] if isinstance(entry['room'], list) else [entry['room']]
