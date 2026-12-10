@@ -65,16 +65,194 @@ const getFixedTimingSlots = (timings, divisionName, subjectId) => {
   return Array.isArray(slots) ? slots : [];
 };
 
-const getLabBatchNames = (subject, divisionName, semester, program) => {
+const isMathsSubject = (subject, semester, prog = 'UG') => {
+  if (prog === 'PG') return false;
+  const sem = parseInt(semester || subject?.semester, 10);
+  if (sem && (sem < 1 || sem > 4)) return false;
+  const name = (subject?.subjectName || '').toLowerCase();
+  const code = (subject?.subjectCode || '').toLowerCase();
+  const dept = (subject?.department || '').toLowerCase();
+  return (
+    name.includes('math') ||
+    name.includes('mats') ||
+    /^ma\d/i.test(code) ||
+    code.includes('mat') ||
+    code.includes('mac') ||
+    dept.includes('math')
+  );
+};
+
+const SLOT_SEQUENCE = ['08:00', '09:00', '10:30', '11:30', '12:30', '14:30', '15:30'];
+
+const getOccupiedHourTimesForSlot = (slot) => {
+  if (!slot || !slot.time || slot.time === 'N/A') return [];
+  if (!slot.batch) return [slot.time];
+  const idx = SLOT_SEQUENCE.indexOf(slot.time);
+  if (idx !== -1 && idx + 1 < SLOT_SEQUENCE.length) {
+    return [SLOT_SEQUENCE[idx], SLOT_SEQUENCE[idx + 1]];
+  }
+  return [slot.time];
+};
+
+const isMinorProject1Subject = (subject, semester, prog = 'UG') => {
+  if (!subject || (prog || 'UG') === 'PG') return false;
+  const sem = Number(semester || subject.semester);
   const name = (subject.subjectName || '').toLowerCase();
   const code = (subject.subjectCode || '').toUpperCase();
-  const isMathLab = [1, 2].includes(Number(semester)) && (name.includes('math') || name.includes('mathematic'));
+  return (
+    sem === 5 &&
+    (code.includes('22UCSL505') || /minor\s*project\s*[–—-]?\s*i\b/.test(name) || name === 'minor project')
+  );
+};
+
+const getLabBatchNames = (subject, divisionName, semester, program, mode = 'static') => {
+  const name = (subject.subjectName || '').toLowerCase();
+  const code = (subject.subjectCode || '').toUpperCase();
+  const isMathLab = (program || 'UG') !== 'PG' && [1, 2, 3, 4].includes(Number(semester)) && isMathsSubject(subject, semester, program || 'UG');
   const isMajorProject = Number(semester) === 7 && (code.includes('22UCSL702') || name.includes('major project'));
-  if (subject.isFullClassLab || isMathLab || isMajorProject) return ['Full Class'];
+  const isDynamicMinorProject1 = mode === 'dynamic' && isMinorProject1Subject(subject, semester, program || 'UG');
+  if (subject.isFullClassLab || isMathLab || isMajorProject || isDynamicMinorProject1) return ['Full Class'];
   const count = Math.max(1, Number(subject.numberOfBatches) || 1);
   const divMatch = (divisionName || '').replace(/DIV|div|Section|section/g, '').match(/[A-Za-z]/);
   const prefix = divMatch ? divMatch[0].toUpperCase() : ((divisionName || '').toUpperCase().includes('B') ? 'B' : 'A');
   return Array.from({ length: count }, (_, index) => `${prefix}${index + 1}`);
+};
+
+const isPhysicalEducationOrYogaSubject = (sub) => {
+  if (!sub) return false;
+  const name = (sub.subjectName || '').toLowerCase();
+  const code = (sub.subjectCode || '').toLowerCase();
+  const dept = (sub.department || '').toLowerCase();
+  return (
+    name.includes('physical education') ||
+    name.includes('yoga') ||
+    code.includes('pyk') ||
+    dept.includes('physical education')
+  );
+};
+
+const isManualLabAssistant1Subject = (sub) => {
+  if (!sub) return false;
+  const name = (sub.subjectName || '').toLowerCase();
+  return (
+    name.includes('unix shell programming') ||
+    name.includes('python programming lab') ||
+    name.includes('minor project') ||
+    name.includes('major project')
+  );
+};
+
+const isMathematicsChemistryOrPhysics = (subject, semester) => {
+  const sem = parseInt(semester || subject?.semester);
+  if (sem && (sem < 1 || sem > 4)) return false;
+  if (isPhysicalEducationOrYogaSubject(subject)) return false;
+  const name = (subject?.subjectName || '').toLowerCase();
+  const code = (subject?.subjectCode || '').toLowerCase();
+  const dept = (subject?.department || '').toLowerCase();
+
+  const isMath = isMathsSubject(subject, sem, 'UG');
+  const isChem = name.includes('chemistry') || name.includes('chem') || code.includes('che') || code.includes('ch1') || dept.includes('chemistry') || dept.includes('chem');
+  const isPhys = name.includes('physics') || (/\bphys/.test(name) && !name.includes('physical')) || code.includes('phy') || ((dept.includes('physics') || dept.includes('phys')) && !dept.includes('physical'));
+
+  return isMath || isChem || isPhys;
+};
+
+const getTheorySlotCountForSubject = (sub, semNum, mode, prog = 'UG') => {
+  if (!sub) return 0;
+  const isSpecialDyn = mode === 'dynamic' && (prog || 'UG') !== 'PG' && [1, 2, 3, 4].includes(Number(semNum)) && isMathematicsChemistryOrPhysics(sub, semNum);
+  if (isSpecialDyn) {
+    const rawHours = (Number(sub.lectureHours) || 0) + (Number(sub.tutorialHours) || 0);
+    const hasLabSlot = (Number(sub.practicalHours) || 0) > 0 || sub.subjectType === 'lab';
+    return rawHours > 0 ? rawHours : (!hasLabSlot ? (Number(sub.credits) || 0) : 0);
+  }
+  return Number(sub.lectureHours) || 0;
+};
+
+const isNaValue = (val) => {
+  const s = String(val || '').trim().toUpperCase();
+  return s === 'N/A' || s === 'NA';
+};
+
+const isOpenElectiveSubject = (sub) => {
+  if (!sub) return false;
+  const cat = (sub.subjectCategory || '').toLowerCase();
+  const code = (sub.subjectCode || '').toUpperCase();
+  const name = (sub.subjectName || '').toLowerCase();
+  return cat === 'open elective' || code.includes('UCSO') || name.includes('open elective');
+};
+
+const getSem56PairwiseLabMeta = (subjectList, semNum, mode, prog = 'UG') => {
+  const sNum = Number(semNum);
+  if ((prog || 'UG') === 'PG' || mode !== 'dynamic' || ![5, 6].includes(sNum)) {
+    return { isActive: false, labIds: new Set(), getLabOrderForSubject: null };
+  }
+  const regularLabs = (subjectList || []).filter(s => {
+    const isLab = (Number(s.practicalHours) || 0) > 0 || s.subjectType === 'lab';
+    if (!isLab || s.isFullClassLab) return false;
+    const sName = (s.subjectName || '').toLowerCase();
+    const sCode = (s.subjectCode || '').toUpperCase();
+    if (sName.includes('minor')) return false;
+    if (sNum === 5 && (sName.includes('digital image') || sName.includes('image processing') || sCode.includes('523'))) {
+      return false;
+    }
+    return true;
+  });
+
+  let pairLabs = regularLabs;
+  if (sNum === 5) {
+    const dbms = regularLabs.find(s => {
+      const sn = (s.subjectName || '').toLowerCase();
+      const sc = (s.subjectCode || '').toUpperCase();
+      return sn.includes('dbms') || sn.includes('database') || sc.includes('501') || sc.includes('504');
+    });
+    const py = regularLabs.find(s => {
+      const sn = (s.subjectName || '').toLowerCase();
+      const sc = (s.subjectCode || '').toUpperCase();
+      return sn.includes('python') || sc.includes('503');
+    });
+    if (dbms && py) pairLabs = [dbms, py];
+  } else if (regularLabs.length > 2) {
+    pairLabs = regularLabs.filter(s => !s.elective && (!s.subjectCategory || s.subjectCategory === 'Compulsory Subject')).slice(0, 2);
+  }
+
+  if (pairLabs.length !== 2) {
+    return { isActive: false, labIds: new Set(), getLabOrderForSubject: null };
+  }
+  const hasThreeBatches = pairLabs.every(s => Number(s.numberOfBatches) === 3);
+  if (!hasThreeBatches) {
+    return { isActive: false, labIds: new Set(), getLabOrderForSubject: null };
+  }
+
+  const sub0Id = String(pairLabs[0]._id);
+  const sub1Id = String(pairLabs[1]._id);
+  return {
+    isActive: true,
+    labIds: new Set([sub0Id, sub1Id]),
+    pairLabs,
+    getLabOrderForSubject: (subId, divName) => {
+      const divMatch = (divName || '').replace(/DIV|div|Section|section/g, '').match(/[A-Za-z]/);
+      const p = divMatch ? divMatch[0].toUpperCase() : ((divName || '').toUpperCase().includes('B') ? 'B' : 'A');
+      const isSecond = String(subId) === sub1Id;
+      const combos = [
+        { slotNum: 1, pairLabel: `${p}1 + ${p}2`, batch: isSecond ? `${p}2` : `${p}1` },
+        { slotNum: 2, pairLabel: `${p}2 + ${p}3`, batch: isSecond ? `${p}3` : `${p}2` },
+        { slotNum: 3, pairLabel: `${p}3 + ${p}1`, batch: isSecond ? `${p}1` : `${p}3` }
+      ];
+      return combos;
+    }
+  };
+};
+
+const formatSlotLabel = (t) => {
+  if (!t) return '';
+  const [h, m] = t.split(':').map(Number);
+  const endHour = h + 1;
+  const to12 = (hr, min) => {
+    const period = hr >= 12 ? 'PM' : 'AM';
+    const h12 = hr % 12 || 12;
+    return min === 0 ? `${h12} ${period}` : `${h12}:${String(min).padStart(2, '0')} ${period}`;
+  };
+  return `${t} (${to12(h, m)}–${to12(endHour, m)})`;
 };
 
 const GenerateTimetable = () => {
@@ -115,16 +293,21 @@ const GenerateTimetable = () => {
   const [activeTab, setActiveTab] = useState('division');
   const [selectedFacultyId, setSelectedFacultyId] = useState('');
   const allFacultyMappingsRef = useRef(allFacultyMappings);
+  const allFixedTimingsRef = useRef(allFixedTimings);
   const divisionsRef = useRef(divisions);
+  const historicalRankingsRef = useRef(historicalRankings);
   const fetchRoomsRef = useRef(null);
 
   const [allDivisions, setAllDivisions] = useState({});
   const [allSubjects, setAllSubjects] = useState({});
+  const allDivisionsRef = useRef(allDivisions);
+  const allSubjectsRef = useRef(allSubjects);
   const [savedSemesters, setSavedSemesters] = useState({});
   const [bySemesterResults, setBySemesterResults] = useState({});
   const [previewSemester, setPreviewSemester] = useState(1);
   const [program, setProgram] = useState(null); // 'UG' or 'PG'
   const [allEntryModes, setAllEntryModes] = useState({});
+  const allEntryModesRef = useRef(allEntryModes);
   const [savingToDb, setSavingToDb] = useState(false);
   const [isSavedToDb, setIsSavedToDb] = useState(false);
   const [showViewModal, setShowViewModal] = useState(false);
@@ -136,8 +319,71 @@ const GenerateTimetable = () => {
 
   const [startTime, setStartTime] = useState(getDefaultStartTime(config.semester));
   const [allStartTimes, setAllStartTimes] = useState({});
+  const allStartTimesRef = useRef(allStartTimes);
   const [semBatchCount, setSemBatchCount] = useState(1);
   const [allSemBatchCounts, setAllSemBatchCounts] = useState({});
+  const allSemBatchCountsRef = useRef(allSemBatchCounts);
+  const loadedSemesterRef = useRef(null);
+  const latestRequestedSemRef = useRef(config.semester);
+  const hydratedSemestersRef = useRef({});
+
+  const normalizeSemSubjectsList = (rawSubjects, semNum) => {
+    const sNum = Number(semNum);
+    return (Array.isArray(rawSubjects) ? rawSubjects : []).map(s => {
+      const sName = (s.subjectName || '').toLowerCase();
+      const sCode = (s.subjectCode || '').toUpperCase();
+      if (sNum === 5 && (sName.includes('digital image') || sName.includes('image processing') || sCode.includes('523'))) {
+        return { ...s, practicalHours: 0, numberOfBatches: 0, subjectType: 'elective' };
+      }
+      return s;
+    });
+  };
+
+  const normalizeFixedTimingsMap = (rawFixed, allowedSubIds = null) => {
+    const clean = {};
+    if (!rawFixed || typeof rawFixed !== 'object') return clean;
+    Object.entries(rawFixed).forEach(([divName, divTimings]) => {
+      if (!divTimings || typeof divTimings !== 'object') return;
+      clean[divName] = {};
+      Object.entries(divTimings).forEach(([subId, slots]) => {
+        if (allowedSubIds && !allowedSubIds.has(String(subId))) return;
+        if (!Array.isArray(slots)) return;
+        const dense = [];
+        let maxIdx = -1;
+        for (let i = 0; i < slots.length; i++) {
+          if (slots[i] && typeof slots[i] === 'object') {
+            maxIdx = i;
+          }
+        }
+        for (let i = 0; i <= maxIdx; i++) {
+          const item = slots[i];
+          dense.push(item && typeof item === 'object' ? { ...item } : { day: '', time: '' });
+        }
+        if (dense.length > 0) {
+          clean[divName][subId] = dense;
+        }
+      });
+    });
+    return clean;
+  };
+
+  const filterFacultyMappingBySubjects = (rawMap, allowedSubIds = null) => {
+    const clean = {};
+    if (!rawMap || typeof rawMap !== 'object') return clean;
+    Object.entries(rawMap).forEach(([divName, divMap]) => {
+      if (!divMap || typeof divMap !== 'object') return;
+      clean[divName] = {};
+      Object.entries(divMap).forEach(([subId, entry]) => {
+        if (allowedSubIds && !allowedSubIds.has(String(subId))) return;
+        if (!entry || typeof entry !== 'object') return;
+        clean[divName][subId] = {
+          theory: entry.theory || '',
+          lab: Array.isArray(entry.lab) ? [...entry.lab] : ['', '']
+        };
+      });
+    });
+    return clean;
+  };
 
   const handleStartTimeChange = (time) => {
     setStartTime(time);
@@ -169,10 +415,52 @@ const GenerateTimetable = () => {
     }
   };
 
+  const getDefaultBatchCount = (sem) => {
+    const s = Number(sem);
+    if (s === 1) return 2;
+    if (s === 3) return 3;
+    if (s === 5) return 2;
+    if (s === 7) return 3;
+    return 1;
+  };
+
   const handleEntryModeChange = (mode) => {
     setEntryMode(mode);
     if (config.semester) {
       setAllEntryModes(prev => ({ ...prev, [config.semester]: mode }));
+    }
+    if (mode === 'dynamic') {
+      setFacultyMapping(prev => {
+        const next = { ...prev };
+        let changed = false;
+        Object.keys(next).forEach(dName => {
+          const divMap = { ...(next[dName] || {}) };
+          subjects.forEach(sub => {
+            if ((sub.practicalHours || 0) > 0 || sub.subjectType === 'lab') {
+              const curLab = divMap[sub._id]?.lab || ['', ''];
+              const theorySub = findCorrespondingTheorySubject(sub, subjects);
+              const asst1 = theorySub ? (divMap[theorySub._id]?.theory || curLab[0]) : curLab[0];
+              let asst2 = curLab[1];
+              if (!asst2 || asst2 === asst1) {
+                const rankInfo = historicalRankings[sub._id];
+                if (rankInfo && Array.isArray(rankInfo.rankings)) {
+                  const topCandidate = rankInfo.rankings.find(r => r.teacherId !== asst1);
+                  if (topCandidate) {
+                    asst2 = topCandidate.teacherId;
+                    changed = true;
+                  }
+                }
+              }
+              divMap[sub._id] = {
+                ...(divMap[sub._id] || {}),
+                lab: [asst1 || '', asst2 || '']
+              };
+            }
+          });
+          next[dName] = divMap;
+        });
+        return changed ? next : prev;
+      });
     }
   };
 
@@ -385,17 +673,103 @@ const GenerateTimetable = () => {
 
   const getAllSemestersForCycle = getGroupedSemesters;
 
+  const switchToSemesterState = (semNum, options = {}) => {
+    const targetSem = parseInt(semNum, 10);
+    const { updatePreview = false, skipAutoAllocate = false } = options;
+    const prevSem = loadedSemesterRef.current;
+
+    if (prevSem && prevSem !== targetSem) {
+      allFacultyMappingsRef.current = { ...allFacultyMappingsRef.current, [prevSem]: facultyMapping };
+      allDivisionsRef.current = { ...allDivisionsRef.current, [prevSem]: divisions };
+      allFixedTimingsRef.current = { ...allFixedTimingsRef.current, [prevSem]: fixedTimings };
+      allSubjectsRef.current = { ...allSubjectsRef.current, [prevSem]: subjects };
+      allEntryModesRef.current = { ...allEntryModesRef.current, [prevSem]: entryMode };
+      allStartTimesRef.current = { ...allStartTimesRef.current, [prevSem]: startTime };
+      allSemBatchCountsRef.current = { ...allSemBatchCountsRef.current, [prevSem]: semBatchCount };
+
+      setAllFacultyMappings(prev => ({ ...prev, [prevSem]: facultyMapping }));
+      setAllDivisions(prev => ({ ...prev, [prevSem]: divisions }));
+      setAllFixedTimings(prev => ({ ...prev, [prevSem]: fixedTimings }));
+      setAllSubjects(prev => ({ ...prev, [prevSem]: subjects }));
+      setAllEntryModes(prev => ({ ...prev, [prevSem]: entryMode }));
+      setAllStartTimes(prev => ({ ...prev, [prevSem]: startTime }));
+      setAllSemBatchCounts(prev => ({ ...prev, [prevSem]: semBatchCount }));
+    }
+
+    // Prevent stale useEffect sync across semester transition until targetSem is hydrated/loaded
+    loadedSemesterRef.current = null;
+    latestRequestedSemRef.current = targetSem;
+
+    setConfig(prev => ({ ...prev, semester: targetSem }));
+    if (updatePreview) {
+      setPreviewSemester(targetSem);
+    }
+
+    const nextStart = allStartTimesRef.current[targetSem] || getDefaultStartTime(targetSem);
+    const nextBatchCount = allSemBatchCountsRef.current[targetSem] || getDefaultBatchCount(targetSem);
+    const nextMode = allEntryModesRef.current[targetSem] || 'dynamic';
+    const nextMap = allFacultyMappingsRef.current[targetSem] || {};
+    const nextFixed = allFixedTimingsRef.current[targetSem] || {};
+    const nextSubs = allSubjectsRef.current[targetSem] || [];
+    const nextDivs = allDivisionsRef.current[targetSem];
+
+    setStartTime(nextStart);
+    setSemBatchCount(nextBatchCount);
+    setEntryMode(nextMode);
+    setFacultyMapping(nextMap);
+    setFixedTimings(nextFixed);
+
+    if (nextDivs) {
+      setDivisions(nextDivs);
+      const totalStr = nextDivs.reduce((acc, d) => acc + (d.strength || 0), 0);
+      setTotalStudentStrength(totalStr);
+      setAllocatedClassroomsCount(nextDivs.length);
+    } else if (!skipAutoAllocate) {
+      const updated = autoAllocateRoomsAllSemesters([targetSem], rooms, null, program);
+      if (updated[targetSem]) {
+        setDivisions(updated[targetSem]);
+      }
+    }
+
+    const activeKey = `${program || 'UG'}_${config.branch || 'CSE'}_${targetSem}`;
+    if (nextSubs.length > 0 && hydratedSemestersRef.current[activeKey]) {
+      setSubjects(nextSubs);
+      loadedSemesterRef.current = targetSem;
+    } else {
+      setSubjects([]);
+    }
+  };
+
   const handleProgramChange = async (newProgram) => {
     setProgram(newProgram);
     const validSems = getProgramSemesters(newProgram)
       .filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0));
 
+    loadedSemesterRef.current = null;
+    hydratedSemestersRef.current = {};
+    allFacultyMappingsRef.current = {};
+    allFixedTimingsRef.current = {};
+    allSubjectsRef.current = {};
+    allEntryModesRef.current = {};
+    allStartTimesRef.current = {};
+    allSemBatchCountsRef.current = {};
+    setAllFacultyMappings({});
+    setAllFixedTimings({});
+    setAllSubjects({});
+    setAllEntryModes({});
+    setAllStartTimes({});
+    setAllSemBatchCounts({});
+    setFacultyMapping({});
+    setFixedTimings({});
+    setSavedSemesters({});
+
     let targetSem = config.semester;
     if (!validSems.includes(config.semester)) {
       targetSem = cycle === 'odd' ? 1 : 2;
+      latestRequestedSemRef.current = targetSem;
       setConfig(prev => ({ ...prev, semester: targetSem }));
       setPreviewSemester(targetSem);
-      setStartTime(allStartTimes[targetSem] || getDefaultStartTime(targetSem));
+      setStartTime(getDefaultStartTime(targetSem));
     }
 
     const defaultStr = newProgram === 'PG' ? 30 : 120;
@@ -408,6 +782,7 @@ const GenerateTimetable = () => {
         ? [{ name: 'DIV-A', strength: 30 }]
         : [{ name: 'DIV-A', strength: 60 }, { name: 'DIV-B', strength: 60 }];
     });
+    allDivisionsRef.current = freshAllDivs;
     setAllDivisions(freshAllDivs);
 
     const updatedRooms = await fetchRooms(newProgram, freshAllDivs);
@@ -418,10 +793,7 @@ const GenerateTimetable = () => {
     setCycle(newCycle);
     setGenMode('priority');
     const prioritySem = newCycle === 'odd' ? 1 : 2;
-    setConfig(prev => ({ ...prev, semester: prioritySem }));
-    setPreviewSemester(prioritySem);
-    setEntryMode(allEntryModes[prioritySem] || 'dynamic');
-    setStartTime(allStartTimes[prioritySem] || getDefaultStartTime(prioritySem));
+    switchToSemesterState(prioritySem, { updatePreview: true, skipAutoAllocate: true });
     const cycleSems = getProgramSemesters()
       .filter(semester => semester % 2 === (newCycle === 'odd' ? 1 : 0));
     autoAllocateRoomsAllSemesters(cycleSems, rooms, null, program);
@@ -431,81 +803,47 @@ const GenerateTimetable = () => {
     setGenMode(newMode);
     if (newMode === 'priority') {
       const prioritySem = cycle === 'odd' ? 1 : 2;
-      setConfig(prev => ({ ...prev, semester: prioritySem }));
-      setPreviewSemester(prioritySem);
-      setEntryMode(allEntryModes[prioritySem] || 'dynamic');
-      setStartTime(allStartTimes[prioritySem] || getDefaultStartTime(prioritySem));
-      setSemBatchCount(allSemBatchCounts[prioritySem] || 1);
+      switchToSemesterState(prioritySem, { updatePreview: true });
     } else {
       const groupedDefaultSem = cycle === 'odd' ? 1 : 2;
-      setConfig(prev => ({ ...prev, semester: groupedDefaultSem }));
-      setPreviewSemester(groupedDefaultSem);
-      setEntryMode(allEntryModes[groupedDefaultSem] || 'dynamic');
-      setStartTime(allStartTimes[groupedDefaultSem] || getDefaultStartTime(groupedDefaultSem));
-      setSemBatchCount(allSemBatchCounts[groupedDefaultSem] || 1);
+      switchToSemesterState(groupedDefaultSem, { updatePreview: true });
     }
   };
 
   const handleSelectSemester = (semNum) => {
-    const currentSem = config.semester;
-    if (currentSem) {
-      setAllFacultyMappings(prev => ({ ...prev, [currentSem]: facultyMapping }));
-      setAllDivisions(prev => ({ ...prev, [currentSem]: divisions }));
-      setAllFixedTimings(prev => ({ ...prev, [currentSem]: fixedTimings }));
-      setAllSubjects(prev => ({ ...prev, [currentSem]: subjects }));
-      setAllEntryModes(prev => ({ ...prev, [currentSem]: entryMode }));
-      setAllStartTimes(prev => ({ ...prev, [currentSem]: startTime }));
-      setAllSemBatchCounts(prev => ({ ...prev, [currentSem]: semBatchCount }));
-    }
-
-    setConfig(prev => ({ ...prev, semester: semNum }));
-    setStartTime(allStartTimes[semNum] || getDefaultStartTime(semNum));
-    setSemBatchCount(allSemBatchCounts[semNum] || 1);
-
-    if (allDivisions[semNum]) {
-      setDivisions(allDivisions[semNum]);
-      const totalStr = allDivisions[semNum].reduce((acc, d) => acc + (d.strength || 0), 0);
-      setTotalStudentStrength(totalStr);
-      setAllocatedClassroomsCount(allDivisions[semNum].length);
-    } else {
-      const updated = autoAllocateRoomsAllSemesters([semNum], rooms, null, program);
-      if (updated[semNum]) {
-        setDivisions(updated[semNum]);
-      }
-    }
-    if (allFacultyMappings[semNum]) {
-      setFacultyMapping(allFacultyMappings[semNum]);
-    }
-    if (allFixedTimings[semNum]) {
-      setFixedTimings(allFixedTimings[semNum]);
-    }
-    if (allEntryModes[semNum]) {
-      setEntryMode(allEntryModes[semNum]);
-    } else {
-      setEntryMode('dynamic');
-    }
+    switchToSemesterState(semNum);
   };
 
   const handleSaveSemesterInputs = async (semNum) => {
     const s = semNum || config.semester;
+    const validSubIds = new Set(subjects.map(sub => String(sub._id)));
+    const normalizedFixed = normalizeFixedTimingsMap(fixedTimings, validSubIds);
     setAllDivisions(prev => ({ ...prev, [s]: divisions }));
     setAllFacultyMappings(prev => ({ ...prev, [s]: facultyMapping }));
-    setAllFixedTimings(prev => ({ ...prev, [s]: fixedTimings }));
+    setAllFixedTimings(prev => ({ ...prev, [s]: normalizedFixed }));
     setAllSubjects(prev => ({ ...prev, [s]: subjects }));
     setAllEntryModes(prev => ({ ...prev, [s]: entryMode }));
     setAllStartTimes(prev => ({ ...prev, [s]: startTime }));
+    setAllSemBatchCounts(prev => ({ ...prev, [s]: semBatchCount }));
+    hydratedSemestersRef.current[`${program || 'UG'}_${config.branch || 'CSE'}_${s}`] = true;
     setSavedSemesters(prev => ({ ...prev, [s]: true }));
 
-    // Persist updated teacher working hours to database for this semester
+    // Save Dynamic/Static semester inputs to DB without prematurely deducting faculty working hours
     try {
-      const currentSemWorkloads = calculateDynamicWorkloadsFrom(facultyMapping);
-      await api.post('/teachers/workload', {
+      await api.post('/timetables/inputs', {
         semester: s,
-        teacherWorkloads: currentSemWorkloads
+        branch: config.branch || 'CSE',
+        program: program || 'UG',
+        entryMode,
+        startTime,
+        semBatchCount,
+        divisions,
+        facultyMapping,
+        fixedTimings: normalizedFixed
       });
       await fetchFaculties();
     } catch (err) {
-      console.error('Error saving teacher workloads to database:', err);
+      console.error('Error saving semester inputs to database:', err);
     }
 
     alert(`Semester ${s} inputs saved successfully!`);
@@ -517,7 +855,7 @@ const GenerateTimetable = () => {
   };
 
   useEffect(() => {
-    if (config.semester) {
+    if (config.semester && loadedSemesterRef.current === config.semester) {
       setAllFacultyMappings(prev => ({
         ...prev,
         [config.semester]: facultyMapping
@@ -526,7 +864,7 @@ const GenerateTimetable = () => {
   }, [facultyMapping, config.semester]);
 
   useEffect(() => {
-    if (config.semester) {
+    if (config.semester && loadedSemesterRef.current === config.semester) {
       setAllFixedTimings(prev => ({
         ...prev,
         [config.semester]: fixedTimings
@@ -609,33 +947,145 @@ const GenerateTimetable = () => {
   }, [program]);
 
   const fetchSubjects = useCallback(async (prog = 'UG') => {
+    const targetSem = parseInt(config.semester, 10);
+    const targetBranch = config.branch || 'CSE';
+    const targetProg = prog || 'UG';
+    latestRequestedSemRef.current = targetSem;
     try {
-      const res = await api.get(`/subjects?semester=${config.semester}&branch=${config.branch}&program=${prog}`);
-      setSubjects(res.data.data);
+      const res = await api.get(`/subjects?semester=${targetSem}&branch=${targetBranch}&program=${targetProg}`);
+      if (parseInt(latestRequestedSemRef.current, 10) !== targetSem) return;
+
+      const rawSubjects = res.data.data;
+      const processedSubjects = normalizeSemSubjectsList(rawSubjects, targetSem);
+      const validSubIds = new Set(processedSubjects.map(s => String(s._id)));
+      setSubjects(processedSubjects);
+      allSubjectsRef.current = { ...allSubjectsRef.current, [targetSem]: processedSubjects };
+      setAllSubjects(prev => ({ ...prev, [targetSem]: processedSubjects }));
       
-      const peSub = res.data.data.find(s => (s.subjectCode || '').includes('UCSE') || (s.subjectName || '').toLowerCase().includes('program') || (s.subjectName || '').toLowerCase().includes('elective') || s.subjectType === 'elective');
+      const peSub = processedSubjects.find(s => (s.subjectCode || '').includes('UCSE') || (s.subjectName || '').toLowerCase().includes('program') || (s.subjectName || '').toLowerCase().includes('elective') || s.subjectType === 'elective');
       if (peSub) setPeCredits(peSub.lectureHours || peSub.credits || 3);
 
-      const oeSub = res.data.data.find(s => (s.subjectCode || '').includes('UCSO') || (s.subjectName || '').toLowerCase().includes('open'));
+      const oeSub = processedSubjects.find(s => (s.subjectCode || '').includes('UCSO') || (s.subjectName || '').toLowerCase().includes('open'));
       if (oeSub) setOeCredits(oeSub.lectureHours || oeSub.credits || 3);
 
-      // Initialize or restore mapping
-      const savedMap = allFacultyMappingsRef.current[config.semester];
-      const currentDivisions = divisionsRef.current;
+      // Initialize or restore mapping & saved Dynamic/Static inputs from DB when reopening
+      const semCacheKey = `${targetProg}_${targetBranch}_${targetSem}`;
+      let savedMap = filterFacultyMappingBySubjects(allFacultyMappingsRef.current[targetSem], validSubIds);
+      let savedFixed = normalizeFixedTimingsMap(allFixedTimingsRef.current[targetSem], validSubIds);
+      let currentDivisions = allDivisionsRef.current[targetSem] || divisionsRef.current;
+      const hasMappedFaculty = savedMap && Object.values(savedMap).some(dMap =>
+        Object.values(dMap || {}).some(entry => Boolean(entry?.theory || (entry?.lab || []).some(Boolean)))
+      );
+      const alreadyHydrated = Boolean(hydratedSemestersRef.current[semCacheKey]);
+      if (!alreadyHydrated && !hasMappedFaculty && Object.keys(savedFixed).length === 0) {
+        try {
+          const inputRes = await api.get('/timetables/inputs', {
+            params: {
+              semester: targetSem,
+              branch: targetBranch,
+              program: targetProg
+            }
+          });
+          if (parseInt(latestRequestedSemRef.current, 10) !== targetSem) return;
+          const restored = inputRes.data?.data;
+          if (restored) {
+            if (Array.isArray(restored.divisions) && restored.divisions.length > 0) {
+              currentDivisions = restored.divisions;
+              setDivisions(restored.divisions);
+              allDivisionsRef.current = { ...allDivisionsRef.current, [targetSem]: restored.divisions };
+              setAllDivisions(prev => ({ ...prev, [targetSem]: restored.divisions }));
+              const totalStr = restored.divisions.reduce((acc, d) => acc + (d.strength || 0), 0);
+              setTotalStudentStrength(totalStr);
+              setAllocatedClassroomsCount(restored.divisions.length);
+            }
+            if (restored.facultyMapping && Object.keys(restored.facultyMapping).length > 0) {
+              savedMap = filterFacultyMappingBySubjects(restored.facultyMapping, validSubIds);
+              allFacultyMappingsRef.current = { ...allFacultyMappingsRef.current, [targetSem]: savedMap };
+              setAllFacultyMappings(prev => ({ ...prev, [targetSem]: savedMap }));
+            }
+            if (restored.fixedTimings && Object.keys(restored.fixedTimings).length > 0) {
+              savedFixed = normalizeFixedTimingsMap(restored.fixedTimings, validSubIds);
+              setFixedTimings(savedFixed);
+              allFixedTimingsRef.current = { ...allFixedTimingsRef.current, [targetSem]: savedFixed };
+              setAllFixedTimings(prev => ({ ...prev, [targetSem]: savedFixed }));
+              if (oeSub) {
+                const firstDivName = currentDivisions[0]?.name || 'DIV-A';
+                const restoredOeSlots = savedFixed[firstDivName]?.[oeSub._id];
+                if (Array.isArray(restoredOeSlots) && restoredOeSlots.length > 0 && restoredOeSlots.length <= 6) {
+                  setOeCredits(restoredOeSlots.length);
+                  setElectiveCredits(prev => ({ ...prev, oe: restoredOeSlots.length }));
+                }
+              }
+            }
+            if (restored.entryMode) {
+              setEntryMode(restored.entryMode);
+              allEntryModesRef.current = { ...allEntryModesRef.current, [targetSem]: restored.entryMode };
+              setAllEntryModes(prev => ({ ...prev, [targetSem]: restored.entryMode }));
+            }
+            if (restored.startTime) {
+              setStartTime(restored.startTime);
+              allStartTimesRef.current = { ...allStartTimesRef.current, [targetSem]: restored.startTime };
+              setAllStartTimes(prev => ({ ...prev, [targetSem]: restored.startTime }));
+            }
+            if (restored.semBatchCount) {
+              setSemBatchCount(restored.semBatchCount);
+              allSemBatchCountsRef.current = { ...allSemBatchCountsRef.current, [targetSem]: restored.semBatchCount };
+              setAllSemBatchCounts(prev => ({ ...prev, [targetSem]: restored.semBatchCount }));
+            }
+          }
+        } catch (restoreErr) {
+          console.error('Error restoring saved semester inputs from database:', restoreErr);
+        }
+      }
+      if (parseInt(latestRequestedSemRef.current, 10) !== targetSem) return;
+
+      hydratedSemestersRef.current[semCacheKey] = true;
+      const effectiveSemMode = allEntryModesRef.current[targetSem] || 'dynamic';
+
       if (savedMap && Object.keys(savedMap).length > 0) {
         // Sync Lab Assistant 1 (lab[0]) with Theory Faculty for all divisions
         const syncedMap = { ...savedMap };
+        const updatedFixed = { ...(savedFixed || {}) };
+        let fixedMigrated = false;
         currentDivisions.forEach(div => {
           if (!syncedMap[div.name]) syncedMap[div.name] = {};
-          res.data.data.forEach(sub => {
+          processedSubjects.forEach(sub => {
+            if (effectiveSemMode === 'dynamic' && isMinorProject1Subject(sub, targetSem, targetProg)) {
+              const legacyTheoryId = syncedMap[div.name]?.[sub._id]?.theory || '';
+              const curFixedSlots = Array.isArray(updatedFixed[div.name]?.[sub._id]) ? updatedFixed[div.name][sub._id] : [];
+              const hasFullClassSlot = curFixedSlots.some(s => s && s.batch === 'Full Class' && Array.isArray(s.labAssistants) && (s.labAssistants[0] || s.labAssistants[1]));
+              if (!hasFullClassSlot && legacyTheoryId) {
+                const rankInfo = historicalRankingsRef.current?.[sub._id];
+                let asst2 = syncedMap[div.name]?.[sub._id]?.lab?.[1] || '';
+                if (!asst2 && rankInfo && Array.isArray(rankInfo.rankings)) {
+                  const topCand = rankInfo.rankings.find(r => r.teacherId !== legacyTheoryId);
+                  if (topCand) asst2 = topCand.teacherId;
+                }
+                updatedFixed[div.name] = {
+                  ...(updatedFixed[div.name] || {}),
+                  [sub._id]: [{ day: '', time: '', batch: 'Full Class', labAssistants: [legacyTheoryId, asst2 || ''] }]
+                };
+                syncedMap[div.name][sub._id] = {
+                  ...(syncedMap[div.name][sub._id] || {}),
+                  lab: [legacyTheoryId, asst2 || '']
+                };
+                fixedMigrated = true;
+              }
+            }
             if (sub.practicalHours > 0) {
-              const theorySub = findCorrespondingTheorySubject(sub, res.data.data);
+              const theorySub = findCorrespondingTheorySubject(sub, processedSubjects);
               const assignedTheoryId = theorySub ? (syncedMap[div.name]?.[theorySub._id]?.theory) : null;
               const curLab = syncedMap[div.name]?.[sub._id]?.lab || ['', ''];
-              const newLab = [assignedTheoryId || '', curLab[1] || ''];
-              if (newLab[0] && newLab[0] === newLab[1]) {
-                newLab[1] = '';
+              let asst2 = curLab[1] || '';
+              if (assignedTheoryId && asst2 === assignedTheoryId) {
+                asst2 = '';
               }
+              const rankInfo = historicalRankingsRef.current?.[sub._id];
+              if (!asst2 && rankInfo && Array.isArray(rankInfo.rankings)) {
+                const topCandidate = rankInfo.rankings.find(r => r.teacherId !== assignedTheoryId);
+                if (topCandidate) asst2 = topCandidate.teacherId;
+              }
+              const newLab = [assignedTheoryId || curLab[0] || '', asst2];
               syncedMap[div.name][sub._id] = {
                 ...(syncedMap[div.name][sub._id] || {}),
                 lab: newLab
@@ -644,11 +1094,20 @@ const GenerateTimetable = () => {
           });
         });
         setFacultyMapping(syncedMap);
+        allFacultyMappingsRef.current = { ...allFacultyMappingsRef.current, [targetSem]: syncedMap };
+        const finalFixed = fixedMigrated ? updatedFixed : savedFixed;
+        setFixedTimings(finalFixed);
+        allFixedTimingsRef.current = { ...allFixedTimingsRef.current, [targetSem]: finalFixed };
+        if (fixedMigrated) {
+          setAllFixedTimings(prev => ({ ...prev, [targetSem]: finalFixed }));
+        }
       } else {
+        setFixedTimings(savedFixed);
+        allFixedTimingsRef.current = { ...allFixedTimingsRef.current, [targetSem]: savedFixed };
         const initialMap = {};
         currentDivisions.forEach(div => {
           initialMap[div.name] = {};
-          res.data.data.forEach(sub => {
+          processedSubjects.forEach(sub => {
             initialMap[div.name][sub._id] = {
               theory: '',
               lab: ['', '']
@@ -656,7 +1115,9 @@ const GenerateTimetable = () => {
           });
         });
         setFacultyMapping(initialMap);
+        allFacultyMappingsRef.current = { ...allFacultyMappingsRef.current, [targetSem]: initialMap };
       }
+      loadedSemesterRef.current = targetSem;
       setResult(null);
     } catch (err) {
       console.error('Error fetching subjects', err);
@@ -668,8 +1129,36 @@ const GenerateTimetable = () => {
   }, [allFacultyMappings]);
 
   useEffect(() => {
+    allFixedTimingsRef.current = allFixedTimings;
+  }, [allFixedTimings]);
+
+  useEffect(() => {
+    allDivisionsRef.current = allDivisions;
+  }, [allDivisions]);
+
+  useEffect(() => {
+    allSubjectsRef.current = allSubjects;
+  }, [allSubjects]);
+
+  useEffect(() => {
+    allEntryModesRef.current = allEntryModes;
+  }, [allEntryModes]);
+
+  useEffect(() => {
+    allStartTimesRef.current = allStartTimes;
+  }, [allStartTimes]);
+
+  useEffect(() => {
+    allSemBatchCountsRef.current = allSemBatchCounts;
+  }, [allSemBatchCounts]);
+
+  useEffect(() => {
     divisionsRef.current = divisions;
   }, [divisions]);
+
+  useEffect(() => {
+    historicalRankingsRef.current = historicalRankings;
+  }, [historicalRankings]);
 
   useEffect(() => {
     if (fetchRoomsRef.current) {
@@ -684,61 +1173,80 @@ const GenerateTimetable = () => {
       fetchLabs();
       fetchHistoricalRankings(program || 'UG');
     }
-  }, [config.semester, config.branch, program, fetchSubjects, fetchFaculties, fetchLabs, fetchHistoricalRankings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.semester, config.branch, program]);
 
-  const getTeacherOtherSemestersWorkload = (teacher, currentSem) => {
-    if (!teacher) return 0;
-    let otherHours = 0;
-    if (teacher.semesterWorkloads) {
-      const semMap = teacher.semesterWorkloads instanceof Map 
-        ? Object.fromEntries(teacher.semesterWorkloads)
-        : teacher.semesterWorkloads;
-      Object.entries(semMap).forEach(([semStr, hrs]) => {
-        if (parseInt(semStr, 10) !== parseInt(currentSem, 10)) {
-          otherHours += (Number(hrs) || 0);
-        }
-      });
-    } else if (teacher.currentWorkload) {
-      if (!savedSemesters[currentSem]) {
-        otherHours = Number(teacher.currentWorkload) || 0;
-      }
-    }
-    return otherHours;
-  };
-
-  const calculateDynamicWorkloadsFrom = (mapping) => {
+  const getGeneratedWorkloadsFromSchedules = (rawSchedules) => {
     const workloads = {};
-    divisions.forEach(div => {
-      const divMap = mapping[div.name] || {};
-      subjects.forEach(sub => {
-        const map = divMap[sub._id];
-        if (!map) return;
-        
-        const theoryHours = (sub.lectureHours || 0) + (sub.tutorialHours || 0);
-        const labHours = sub.practicalHours || 0;
-        
-        if (map.theory) {
-          workloads[map.theory] = (workloads[map.theory] || 0) + theoryHours;
-        }
-        // Lab Asst 1 is now auto = theory faculty (already counted above via map.theory)
-        // Lab Asst 2 is stored per-batch in fixedTimings[div][sub][slot].labAssistants[1]
-        // Count lab asst 2 workload from fixedTimings batch slots
-        const batchSlots = getFixedTimingSlots(fixedTimings, div.name, sub._id);
-        const batchCount = Math.max(1, Number(sub.numberOfBatches) || 1);
-        const labSlotStart = sub.lectureHours || 0;
-        for (let bi = 0; bi < batchCount; bi++) {
-          const slot = batchSlots[labSlotStart + bi];
-          if (slot && slot.labAssistants && slot.labAssistants[1]) {
-            workloads[slot.labAssistants[1]] = (workloads[slot.labAssistants[1]] || 0) + labHours;
-          }
-        }
-        // Fallback: also count legacy facultyMapping.lab entries if still present
-        if (map.lab && map.lab[1]) {
-          workloads[map.lab[1]] = (workloads[map.lab[1]] || 0) + labHours;
-        }
+    if (!rawSchedules || typeof rawSchedules !== 'object') return workloads;
+    const seenSlots = new Set();
+
+    const toMins = (t) => {
+      if (!t || !String(t).includes(':')) return 0;
+      const [h, m] = String(t).split(':').map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+
+    Object.values(rawSchedules).forEach(entries => {
+      if (!Array.isArray(entries)) return;
+      entries.forEach(entry => {
+        const duration = entry.endTime && entry.startTime
+          ? Math.max(1, (toMins(entry.endTime) - toMins(entry.startTime)) / 60)
+          : (entry.type === 'lab' || entry.batch ? 2 : 1);
+
+        const facList = (Array.isArray(entry.faculty) && entry.faculty.length > 0)
+          ? entry.faculty
+          : [entry.labFaculty, ...(Array.isArray(entry.labAssistants) ? entry.labAssistants : [])];
+
+        facList.forEach(f => {
+          const fid = f && (typeof f === 'object' ? (f._id || f.id) : f);
+          if (!fid) return;
+          const fStr = String(fid);
+          const dedupKey = `${fStr}_${entry.day}_${entry.startTime}_${duration}`;
+          if (seenSlots.has(dedupKey)) return;
+          seenSlots.add(dedupKey);
+          workloads[fStr] = (workloads[fStr] || 0) + duration;
+        });
       });
     });
+
     return workloads;
+  };
+
+  // Compute faculty's actual used working hours ONLY from generated in-memory or saved DB timetables
+  const getEffectiveUsedHoursForTeacher = (teacher, currentSem, excludeCurrentSem = false) => {
+    if (!teacher) return 0;
+    const curSemNum = parseInt(currentSem, 10);
+    const isCurrentOdd = !isNaN(curSemNum) ? (curSemNum % 2 !== 0) : true;
+    const tId = String(teacher._id);
+
+    const semMap = teacher.semesterWorkloads
+      ? (teacher.semesterWorkloads instanceof Map
+          ? Object.fromEntries(teacher.semesterWorkloads)
+          : teacher.semesterWorkloads)
+      : {};
+
+    const semNums = new Set([
+      ...Object.keys(semMap).map(k => parseInt(k, 10)),
+      ...Object.keys(bySemesterResults || {}).map(k => parseInt(k, 10))
+    ]);
+
+    let usedHours = 0;
+    semNums.forEach(semNum => {
+      if (isNaN(semNum)) return;
+      if ((semNum % 2 !== 0) !== isCurrentOdd) return;
+      if (excludeCurrentSem && semNum === curSemNum) return;
+
+      const genData = bySemesterResults?.[semNum];
+      if (genData && genData.rawSchedules && Object.keys(genData.rawSchedules).length > 0) {
+        const genMap = getGeneratedWorkloadsFromSchedules(genData.rawSchedules);
+        usedHours += (genMap[tId] || 0);
+      } else {
+        usedHours += (Number(semMap[String(semNum)]) || 0);
+      }
+    });
+
+    return usedHours;
   };
 
   const handleTheorySelect = (divName, subjectId, teacherId) => {
@@ -753,35 +1261,14 @@ const GenerateTimetable = () => {
     });
 
     if (teacherId) {
-      const tempMapping = { 
-        ...facultyMapping, 
-        [divName]: { 
-           ...(facultyMapping[divName] || {}), 
-           [subjectId]: { ...((facultyMapping[divName] || {})[subjectId] || {}), theory: teacherId } 
-        } 
-      };
-
-      // Also set Lab Assistant 1 (lab[0]) for all corresponding lab subjects
-      relatedLabSubs.forEach(labSub => {
-        const curLab = tempMapping[divName]?.[labSub._id]?.lab || ['', ''];
-        const newLab = [...curLab];
-        newLab[0] = teacherId;
-        if (newLab[1] === teacherId) newLab[1] = ''; // Ensure Assistant 1 & 2 are never the same
-        tempMapping[divName][labSub._id] = {
-          ...(tempMapping[divName][labSub._id] || {}),
-          lab: newLab
-        };
-      });
-
-      const tempWorkloads = calculateDynamicWorkloadsFrom(tempMapping);
+      const sub = subjects.find(s => s._id === subjectId);
+      const requiredHours = sub ? ((sub.lectureHours || 0) + (sub.tutorialHours || 0)) : 0;
       const teacher = faculties.find(f => f._id === teacherId);
-      const otherWorkload = getTeacherOtherSemestersWorkload(teacher, config.semester);
-      const totalRequested = otherWorkload + (tempWorkloads[teacherId] || 0);
+      const baseUsed = getEffectiveUsedHoursForTeacher(teacher, config.semester, true);
       const maxAllowed = getFacultyMaxWorkload(teacherId);
-      
-      if (totalRequested > maxAllowed) {
-        const currentThisSem = (calculateDynamicWorkloadsFrom(facultyMapping)[teacherId]) || 0;
-        const remaining = maxAllowed - otherWorkload - currentThisSem;
+
+      if ((baseUsed + requiredHours) > maxAllowed) {
+        const remaining = maxAllowed - baseUsed;
         alert(`Cannot assign ${teacher.name}! Their working hours would be exceeded.\nThey only have ${Math.max(0, remaining)} hours remaining based on their Role.`);
         return;
       }
@@ -798,6 +1285,15 @@ const GenerateTimetable = () => {
         // If Lab Assistant 2 was already this teacher, clear Lab Assistant 2
         if (newLab[1] === teacherId) {
           newLab[1] = '';
+        }
+        if (entryMode === 'dynamic' && !newLab[1]) {
+          const rankInfo = historicalRankings[labSub._id];
+          if (rankInfo && Array.isArray(rankInfo.rankings)) {
+            const topCandidate = rankInfo.rankings.find(r => r.teacherId !== teacherId);
+            if (topCandidate) {
+              newLab[1] = topCandidate.teacherId;
+            }
+          }
         }
         nextDivMap[labSub._id] = {
           ...(nextDivMap[labSub._id] || {}),
@@ -824,27 +1320,13 @@ const GenerateTimetable = () => {
         return;
       }
 
-      const currentLab = (facultyMapping[divName]?.[subjectId]?.lab) || ['', ''];
-      const newLab = [...currentLab];
-      newLab[index] = teacherId;
-      
-      const tempMapping = { 
-        ...facultyMapping, 
-        [divName]: { 
-           ...(facultyMapping[divName] || {}), 
-           [subjectId]: { ...((facultyMapping[divName] || {})[subjectId] || {}), lab: newLab } 
-        } 
-      };
-      
-      const tempWorkloads = calculateDynamicWorkloadsFrom(tempMapping);
+      const requiredHours = labSub ? (labSub.practicalHours || 0) : 0;
       const teacher = faculties.find(f => f._id === teacherId);
-      const otherWorkload = getTeacherOtherSemestersWorkload(teacher, config.semester);
-      const totalRequested = otherWorkload + (tempWorkloads[teacherId] || 0);
+      const baseUsed = getEffectiveUsedHoursForTeacher(teacher, config.semester, true);
       const maxAllowed = getFacultyMaxWorkload(teacherId);
-      
-      if (totalRequested > maxAllowed) {
-        const currentThisSem = (calculateDynamicWorkloadsFrom(facultyMapping)[teacherId]) || 0;
-        const remaining = maxAllowed - otherWorkload - currentThisSem;
+
+      if ((baseUsed + requiredHours) > maxAllowed) {
+        const remaining = maxAllowed - baseUsed;
         alert(`Cannot assign ${teacher.name}! Their working hours would be exceeded.\nThey only have ${Math.max(0, remaining)} hours remaining based on their Role.`);
         return;
       }
@@ -891,11 +1373,36 @@ const GenerateTimetable = () => {
   };
 
   const handleSubjectBatchCountChange = async (subjectId, newCount) => {
-    // Optimistically update local subjects state
+    const targetSub = subjects.find(s => s._id === subjectId);
+    // Optimistically update local subjects & allSubjects state
     setSubjects(prev => prev.map(s => s._id === subjectId ? { ...s, numberOfBatches: newCount } : s));
-    // Persist to DB
+    if (config.semester) {
+      const updatedList = (allSubjectsRef.current[config.semester] || subjects).map(s =>
+        s._id === subjectId ? { ...s, numberOfBatches: newCount } : s
+      );
+      allSubjectsRef.current = { ...allSubjectsRef.current, [config.semester]: updatedList };
+      setAllSubjects(prev => ({ ...prev, [config.semester]: updatedList }));
+    }
+    // Persist to DB with all required schema fields
+    if (!targetSub) return;
     try {
-      await api.put(`/subjects/${subjectId}`, { numberOfBatches: newCount });
+      await api.put(`/subjects/${subjectId}`, {
+        subjectCode: targetSub.subjectCode,
+        subjectName: targetSub.subjectName,
+        semester: Number(targetSub.semester),
+        department: targetSub.department || 'CSE',
+        branch: targetSub.branch || config.branch || 'CSE',
+        subjectType: targetSub.subjectType || 'lab',
+        credits: Number(targetSub.credits) || 0,
+        lectureHours: Number(targetSub.lectureHours) || 0,
+        tutorialHours: Number(targetSub.tutorialHours) || 0,
+        practicalHours: Number(targetSub.practicalHours) || 0,
+        numberOfBatches: Math.max(1, Number(newCount) || 1),
+        subjectCategory: targetSub.subjectCategory || 'Compulsory Subject',
+        elective: Boolean(targetSub.elective),
+        isFullClassLab: Boolean(targetSub.isFullClassLab),
+        program: targetSub.program || program || 'UG'
+      });
     } catch (err) {
       console.error('Failed to save batch count', err);
     }
@@ -907,15 +1414,93 @@ const GenerateTimetable = () => {
       updated[divName] = { ...(updated[divName] || {}) };
       const current = getFixedTimingSlots(updated, divName, subjectId);
       const newArr = [...current];
-      if (!newArr[index]) newArr[index] = { day: '', time: '' };
-      newArr[index] = {
+      for (let idx = 0; idx <= index; idx++) {
+        if (!newArr[idx] || typeof newArr[idx] !== 'object') {
+          newArr[idx] = { day: '', time: '' };
+        }
+      }
+      const nextEntry = {
         ...newArr[index],
         ...(batchName ? { batch: batchName } : {}),
         [field]: value
       };
+      if (entryMode === 'dynamic' && (field === 'day' || field === 'time')) {
+        if (isNaValue(value)) {
+          nextEntry.day = 'N/A';
+          nextEntry.time = 'N/A';
+        } else if (field === 'day' && isNaValue(newArr[index]?.time)) {
+          nextEntry.time = '';
+        } else if (field === 'time' && isNaValue(newArr[index]?.day)) {
+          nextEntry.day = '';
+        }
+      }
+      newArr[index] = nextEntry;
       updated[divName][subjectId] = newArr;
       return updated;
     });
+  };
+
+  const checkManualSlotClash = (divName, subId, slotIndex) => {
+    const currentSlot = fixedTimings[divName]?.[subId]?.[slotIndex];
+    if (!currentSlot?.day || !currentSlot?.time || currentSlot.day === 'N/A' || currentSlot.time === 'N/A') return null;
+
+    const semNum = parseInt(config.semester, 10);
+    const currentSub = subjects.find(s => s._id?.toString() === subId?.toString());
+    if (![1, 2, 3, 4].includes(semNum) || !isMathematicsChemistryOrPhysics(currentSub, semNum)) return null;
+
+    const currentHourTimes = getOccupiedHourTimesForSlot(currentSlot);
+    const curIsBatch = Boolean(currentSlot.batch && currentSlot.batch !== 'Full Class');
+
+    // 1. Division Clash: Check against other theory credits or 2-hour labs in the same division
+    for (const [sId, slots] of Object.entries(fixedTimings[divName] || {})) {
+      if (!Array.isArray(slots)) continue;
+      const otherSub = subjects.find(s => s._id?.toString() === sId?.toString());
+      if (!isMathematicsChemistryOrPhysics(otherSub, semNum)) continue;
+      for (let idx = 0; idx < slots.length; idx++) {
+        if (sId === subId && idx === slotIndex) continue;
+        const other = slots[idx];
+        if (!other || other.day !== currentSlot.day || !other.time || other.day === 'N/A' || other.time === 'N/A') continue;
+
+        const otherIsBatch = Boolean(other.batch && other.batch !== 'Full Class');
+        // Separate subjects running simultaneous different batches (not Full Class) can overlap at division level
+        if (sId !== subId && curIsBatch && otherIsBatch && currentSlot.batch !== other.batch) continue;
+
+        const otherHourTimes = getOccupiedHourTimesForSlot(other);
+        if (currentHourTimes.some(ht => otherHourTimes.includes(ht))) {
+          const otherName = otherSub?.subjectCode || otherSub?.subjectName || 'Credit';
+          const slotTag = other.batch ? `Lab (${other.batch})` : `Credit ${idx + 1}`;
+          return `Clash with ${otherName} (${slotTag}) in ${divName}`;
+        }
+      }
+    }
+
+    // 2. Faculty Clash: Check if assigned faculty/assistants have an overlapping class/lab in another division
+    const curFacIds = new Set(
+      [facultyMapping[divName]?.[subId]?.theory, ...(currentSlot.labAssistants || [])].filter(Boolean)
+    );
+    if (curFacIds.size > 0) {
+      for (const [dName, divMap] of Object.entries(facultyMapping || {})) {
+        if (dName === divName) continue;
+        for (const [otherSubId, facEntry] of Object.entries(divMap || {})) {
+          const otherSub = subjects.find(s => s._id?.toString() === otherSubId?.toString());
+          if (!isMathematicsChemistryOrPhysics(otherSub, semNum)) continue;
+          const otherSlots = fixedTimings[dName]?.[otherSubId] || [];
+          for (const os of otherSlots) {
+            if (!os || os.day !== currentSlot.day || !os.time || os.day === 'N/A' || os.time === 'N/A') continue;
+            const osFacIds = [facEntry?.theory, ...(os.labAssistants || [])].filter(Boolean);
+            const matchedFid = osFacIds.find(fid => curFacIds.has(fid));
+            if (!matchedFid) continue;
+            const osHourTimes = getOccupiedHourTimesForSlot(os);
+            if (currentHourTimes.some(ht => osHourTimes.includes(ht))) {
+              const facObj = faculties.find(f => f._id === matchedFid);
+              return `Faculty ${facObj?.name || 'Faculty'} busy in ${dName}`;
+            }
+          }
+        }
+      }
+    }
+
+    return null;
   };
 
   const getElectiveConfig = (subs) => {
@@ -1006,6 +1591,21 @@ const GenerateTimetable = () => {
       }
       return sub;
     }));
+    setFixedTimings(prev => {
+      const updated = { ...prev };
+      divisions.forEach(div => {
+        if (!updated[div.name]) return;
+        const nextDiv = { ...updated[div.name] };
+        groupSubs.forEach(sub => {
+          const cur = getFixedTimingSlots(updated, div.name, sub._id);
+          if (cur.length > validCredits) {
+            nextDiv[sub._id] = cur.slice(0, validCredits);
+          }
+        });
+        updated[div.name] = nextDiv;
+      });
+      return updated;
+    });
   };
 
   const handleElectiveGroupTimingChange = (groupSubs, index, field, value) => {
@@ -1016,8 +1616,23 @@ const GenerateTimetable = () => {
         groupSubs.forEach(sub => {
           const current = getFixedTimingSlots(updated, div.name, sub._id);
           const newArr = [...current];
-          if (!newArr[index]) newArr[index] = { day: '', time: '' };
-          newArr[index] = { ...newArr[index], [field]: value };
+          for (let idx = 0; idx <= index; idx++) {
+            if (!newArr[idx] || typeof newArr[idx] !== 'object') {
+              newArr[idx] = { day: '', time: '' };
+            }
+          }
+          const nextEntry = { ...newArr[index], [field]: value };
+          if (entryMode === 'dynamic' && (field === 'day' || field === 'time')) {
+            if (isNaValue(value)) {
+              nextEntry.day = 'N/A';
+              nextEntry.time = 'N/A';
+            } else if (field === 'day' && isNaValue(newArr[index]?.time)) {
+              nextEntry.time = '';
+            } else if (field === 'time' && isNaValue(newArr[index]?.day)) {
+              nextEntry.day = '';
+            }
+          }
+          newArr[index] = nextEntry;
           updated[div.name][sub._id] = newArr;
         });
       });
@@ -1048,175 +1663,423 @@ const GenerateTimetable = () => {
       return;
     }
 
-    const semestersForValidation = genMode === 'grouped'
+    const activeProg = program || 'UG';
+    const activeBranch = config.branch || 'CSE';
+    const targetSems = genMode === 'grouped'
       ? getGroupedSemesters()
       : [cycle === 'odd' ? 1 : 2];
-    for (const sem of semestersForValidation) {
-      const semEntryMode = allEntryModes[sem] || (sem === Number(config.semester) ? entryMode : 'dynamic');
-      if (semEntryMode !== 'static') continue;
-      const semSubjects = allSubjects[sem] || (Number(config.semester) === Number(sem) ? subjects : []);
-      const semDivisions = allDivisions[sem] || (Number(config.semester) === Number(sem) ? divisions : []);
-      const semFixed = allFixedTimings[sem] || (Number(config.semester) === Number(sem) ? fixedTimings : {});
-      const missingLabAssignments = [];
-      semDivisions.forEach(div => {
-        semSubjects
-          .filter(sub => (sub.practicalHours || 0) > 0 || sub.subjectType === 'lab')
-          .forEach(sub => {
-            getLabBatchNames(sub, div.name, sem, program).forEach(batchName => {
-              const timings = getFixedTimingSlots(semFixed, div.name, sub._id).filter(slot =>
-                (slot.batch || slot.sourceBatch) === batchName
-              );
-              const timing = timings[0];
-              const hasTiming = timings.length === 1 && timing?.day && timing.day !== 'N/A' &&
-                timing.time && timing.time !== 'N/A';
-              if (!hasTiming) {
-                missingLabAssignments.push(`${div.name} · ${sub.subjectCode || sub.subjectName} · ${batchName}`);
-              }
-            });
-          });
-      });
-      if (missingLabAssignments.length > 0) {
-        alert(`Static lab timings are required for every subject and batch in Semester ${sem}:\n${missingLabAssignments.join('\n')}`);
-        return;
-      }
-    }
-
-    if (genMode === 'grouped') {
-      const semsToGenerate = getGroupedSemesters();
-      const allocatedNow = autoAllocateRoomsAllSemesters(semsToGenerate, rooms, null, program);
-      
-      const missing = [];
-      semsToGenerate.forEach(s => {
-        const sDivs = allocatedNow[s] || allDivisions[s] || [];
-        sDivs.forEach(d => {
-          if (!d.assignedRoom) {
-            missing.push(`Sem ${s} ${d.name} (Strength: ${d.strength || (program === 'PG' ? 30 : 60)})`);
-          }
-        });
-      });
-
-      if (missing.length > 0) {
-        alert(`⚠️ Room Allocation Warning:\n\nCannot generate timetables because no suitable unassigned ${program || 'UG'} classrooms are available in Infrastructure for:\n${missing.map(m => `• ${m}`).join('\n')}\n\nPlease add or configure classrooms with sufficient capacity in the Infrastructure page (/infrastructure).`);
-        return;
-      }
-    } else {
-      const prioritySem = cycle === 'odd' ? 1 : 2;
-      const allocatedNow = autoAllocateRoomsAllSemesters([prioritySem], rooms, null, program);
-      const sDivs = allocatedNow[prioritySem] || divisions;
-      const missing = sDivs.filter(d => !d.assignedRoom);
-      if (missing.length > 0) {
-        alert(`⚠️ Room Allocation Warning:\n\nCannot generate timetable because no suitable unassigned ${program || 'UG'} classrooms are available in Infrastructure for:\n${missing.map(d => `• Sem ${prioritySem} ${d.name} (Strength: ${d.strength || (program === 'PG' ? 30 : 60)})`).join('\n')}\n\nPlease add or configure classrooms with sufficient capacity in the Infrastructure page (/infrastructure).`);
-        return;
-      }
-    }
 
     setLoading(true);
     setProgress(10);
     setResult(null);
     setIsSavedToDb(false);
-    
+
     const interval = setInterval(() => {
       setProgress(prev => (prev < 90 ? prev + 10 : prev));
     }, 500);
 
     try {
-      setProgress(20);
+      setProgress(15);
+
+      // 1. Ensure rooms list is available
+      let roomList = rooms;
+      if (!Array.isArray(roomList) || roomList.length === 0) {
+        roomList = await fetchRooms(activeProg);
+      }
+
+      // 2. Fetch all saved SemesterInput records for this branch & program in a single request
+      const savedDocsBySem = {};
+      try {
+        const inputsRes = await api.get('/timetables/inputs', {
+          params: { branch: activeBranch, program: activeProg }
+        });
+        (inputsRes.data?.data || []).forEach(doc => {
+          if (doc && doc.semester !== undefined) {
+            savedDocsBySem[Number(doc.semester)] = doc;
+          }
+        });
+      } catch (inputFetchErr) {
+        console.error('Error loading saved semester inputs prior to generation:', inputFetchErr);
+      }
+
+      // 3. Resolve subjects & inputs strictly per semester without falling back across semesters
+      const currentSemNum = parseInt(config.semester, 10);
+      const isLiveSemSynced = loadedSemesterRef.current === currentSemNum;
+
+      const resolvedSubjects = {};
+      const resolvedDivsRaw = {};
+      const resolvedMappings = {};
+      const resolvedFixed = {};
+      const resolvedModes = {};
+      const resolvedStartTimes = {};
+      const resolvedBatchCounts = {};
+      const resolvedHydratedKeys = {};
+
+      for (const semNum of targetSems) {
+        let semSubs = [];
+        if (isLiveSemSynced && semNum === currentSemNum && Array.isArray(subjects) && subjects.length > 0) {
+          semSubs = subjects;
+        } else if (Array.isArray(allSubjectsRef.current[semNum]) && allSubjectsRef.current[semNum].length > 0) {
+          semSubs = allSubjectsRef.current[semNum];
+        } else {
+          const subRes = await api.get(`/subjects?semester=${semNum}&branch=${activeBranch}&program=${activeProg}`);
+          semSubs = normalizeSemSubjectsList(subRes.data?.data || [], semNum);
+        }
+
+        if (!semSubs || semSubs.length === 0) {
+          alert(`No subjects found in database for ${activeProg} Semester ${semNum} (${activeBranch}). Please add subjects before generating.`);
+          return;
+        }
+
+        resolvedSubjects[semNum] = semSubs;
+        const validSubIds = new Set(semSubs.map(s => String(s._id)));
+
+        const semCacheKey = `${activeProg}_${activeBranch}_${semNum}`;
+        const hasLiveEdits = isLiveSemSynced && semNum === currentSemNum;
+        const useInMem = hasLiveEdits || Boolean(hydratedSemestersRef.current[semCacheKey]);
+        const savedDoc = savedDocsBySem[Number(semNum)] || null;
+
+        const rawDivs = hasLiveEdits
+          ? divisions
+          : (useInMem
+              ? allDivisionsRef.current[semNum]
+              : (Array.isArray(savedDoc?.divisions) && savedDoc.divisions.length > 0
+                  ? savedDoc.divisions
+                  : allDivisionsRef.current[semNum]));
+
+        resolvedDivsRaw[semNum] = (Array.isArray(rawDivs) && rawDivs.length > 0)
+          ? rawDivs
+          : (activeProg === 'PG'
+              ? [{ name: 'DIV-A', strength: 30 }]
+              : [{ name: 'DIV-A', strength: 60 }, { name: 'DIV-B', strength: 60 }]);
+
+        const rawMap = hasLiveEdits
+          ? facultyMapping
+          : (useInMem ? (allFacultyMappingsRef.current[semNum] || {}) : (savedDoc?.facultyMapping || {}));
+        resolvedMappings[semNum] = filterFacultyMappingBySubjects(rawMap, validSubIds);
+
+        const rawFixed = hasLiveEdits
+          ? fixedTimings
+          : (useInMem ? (allFixedTimingsRef.current[semNum] || {}) : (savedDoc?.fixedTimings || {}));
+        resolvedFixed[semNum] = normalizeFixedTimingsMap(rawFixed, validSubIds);
+
+        const rawMode = hasLiveEdits
+          ? entryMode
+          : (useInMem ? (allEntryModesRef.current[semNum] || 'dynamic') : (savedDoc?.entryMode || 'dynamic'));
+        resolvedModes[semNum] = isEntryModeSupported(semNum, activeProg) ? rawMode : 'dynamic';
+
+        const rawStart = hasLiveEdits
+          ? startTime
+          : (useInMem
+              ? (allStartTimesRef.current[semNum] || savedDoc?.startTime || getDefaultStartTime(semNum))
+              : (savedDoc?.startTime || getDefaultStartTime(semNum)));
+        resolvedStartTimes[semNum] = rawStart;
+
+        const rawBatch = hasLiveEdits
+          ? semBatchCount
+          : (useInMem
+              ? (allSemBatchCountsRef.current[semNum] || savedDoc?.semBatchCount || getDefaultBatchCount(semNum))
+              : (savedDoc?.semBatchCount || getDefaultBatchCount(semNum)));
+        resolvedBatchCounts[semNum] = rawBatch;
+        resolvedHydratedKeys[semCacheKey] = true;
+      }
+
+      // 4. Static entry lab timing validation strictly for static semesters
+      for (const sem of targetSems) {
+        if (resolvedModes[sem] !== 'static') continue;
+        const semSubs = resolvedSubjects[sem] || [];
+        const semDivs = resolvedDivsRaw[sem] || [];
+        const semFixed = resolvedFixed[sem] || {};
+        const missingLabAssignments = [];
+        semDivs.forEach(div => {
+          semSubs
+            .filter(sub => (sub.practicalHours || 0) > 0 || sub.subjectType === 'lab')
+            .forEach(sub => {
+              getLabBatchNames(sub, div.name, sem, activeProg).forEach(batchName => {
+                const timings = getFixedTimingSlots(semFixed, div.name, sub._id).filter(slot =>
+                  slot && (slot.batch || slot.sourceBatch) === batchName
+                );
+                const timing = timings[0];
+                const hasTiming = timings.length === 1 && timing?.day && timing.day !== 'N/A' &&
+                  timing.time && timing.time !== 'N/A';
+                if (!hasTiming) {
+                  missingLabAssignments.push(`${div.name} · ${sub.subjectCode || sub.subjectName} · ${batchName}`);
+                }
+              });
+            });
+        });
+        if (missingLabAssignments.length > 0) {
+          alert(`Static lab timings are required for every subject and batch in Semester ${sem}:\n${missingLabAssignments.join('\n')}`);
+          return;
+        }
+      }
+
+      // 5. Auto-allocate conflict-free classrooms across the target semesters using their resolved divisions
+      const allocatedBySem = autoAllocateRoomsAllSemesters(targetSems, roomList, resolvedDivsRaw, activeProg);
+      const missingRooms = [];
+      targetSems.forEach(s => {
+        const sDivs = allocatedBySem[s] || resolvedDivsRaw[s] || [];
+        sDivs.forEach(d => {
+          if (!d.assignedRoom) {
+            missingRooms.push(`Sem ${s} ${d.name} (Strength: ${d.strength || (activeProg === 'PG' ? 30 : 60)})`);
+          }
+        });
+      });
+
+      if (missingRooms.length > 0) {
+        alert(`⚠️ Room Allocation Warning:\n\nCannot generate ${genMode === 'grouped' ? 'timetables' : 'timetable'} because no suitable unassigned ${activeProg} classrooms are available in Infrastructure for:\n${missingRooms.map(m => `• ${m}`).join('\n')}\n\nPlease add or configure classrooms with sufficient capacity in the Infrastructure page (/infrastructure).`);
+        return;
+      }
+
+      // Keep all* caches/state synced for preview & DB save without cross-polluting active editor
+      Object.assign(hydratedSemestersRef.current, resolvedHydratedKeys);
+      allSubjectsRef.current = { ...allSubjectsRef.current, ...resolvedSubjects };
+      allFacultyMappingsRef.current = { ...allFacultyMappingsRef.current, ...resolvedMappings };
+      allFixedTimingsRef.current = { ...allFixedTimingsRef.current, ...resolvedFixed };
+      allEntryModesRef.current = { ...allEntryModesRef.current, ...resolvedModes };
+      allStartTimesRef.current = { ...allStartTimesRef.current, ...resolvedStartTimes };
+      allSemBatchCountsRef.current = { ...allSemBatchCountsRef.current, ...resolvedBatchCounts };
+      setAllSubjects(prev => ({ ...prev, ...resolvedSubjects }));
+      setAllFacultyMappings(prev => ({ ...prev, ...resolvedMappings }));
+      setAllFixedTimings(prev => ({ ...prev, ...resolvedFixed }));
+      setAllEntryModes(prev => ({ ...prev, ...resolvedModes }));
+      setAllStartTimes(prev => ({ ...prev, ...resolvedStartTimes }));
+      setAllSemBatchCounts(prev => ({ ...prev, ...resolvedBatchCounts }));
+
+      setProgress(25);
 
       const facultyMaxWorkloads = {};
       faculties.forEach(f => facultyMaxWorkloads[f._id] = getFacultyMaxWorkload(f._id));
 
-      const cleanFixedForSem = (rawFixed, sem, semSubs) => {
-        if (!rawFixed) return {};
-        const sNum = parseInt(sem);
-        if (program !== 'PG' && [5, 6, 7].includes(sNum)) {
-          const { peGroups } = getElectiveConfig(semSubs || subjects);
+      const cleanFixedForSem = (rawFixed, sem, semSubs, activeMode) => {
+        if (!rawFixed || typeof rawFixed !== 'object') return {};
+        const sNum = parseInt(sem, 10);
+        const currentSubs = semSubs || [];
+        const validIds = new Set(currentSubs.map(sub => String(sub._id)));
+
+        if (activeMode !== 'static') {
+          // In Dynamic Entry:
+          // - UG Sem 1-4 Mathematics, Chemistry, and Physics: preserve both manual Theory and manual 2-hour Lab timings (including N/A)
+          // - Open Elective subjects: preserve configured exact Day/Time slots (including N/A)
+          // - All other subjects: clear day/time for automatic scheduling
+          const dynamicCleaned = {};
+          Object.entries(rawFixed).forEach(([divName, divTimings]) => {
+            if (!divTimings || typeof divTimings !== 'object') return;
+            dynamicCleaned[divName] = {};
+            Object.entries(divTimings).forEach(([subId, slots]) => {
+              if (!validIds.has(String(subId)) || !Array.isArray(slots)) return;
+              const subObj = currentSubs.find(s => s._id?.toString() === subId?.toString());
+              const isManualSub = isOpenElectiveSubject(subObj) || (activeProg !== 'PG' && [1, 2, 3, 4].includes(sNum) && isMathematicsChemistryOrPhysics(subObj, sNum));
+              dynamicCleaned[divName][subId] = slots
+                .filter(s => s && typeof s === 'object')
+                .map(s => {
+                  const slotIsNa = isNaValue(s?.day) || isNaValue(s?.time);
+                  if (slotIsNa && isManualSub) {
+                    return { ...s, day: 'N/A', time: 'N/A' };
+                  }
+                  const hasValidTiming = s?.day && s?.time && !isNaValue(s.day) && !isNaValue(s.time);
+                  if (hasValidTiming && isManualSub) {
+                    return { ...s };
+                  }
+                  return {
+                    ...s,
+                    day: '',
+                    time: ''
+                  };
+                });
+            });
+          });
+          return dynamicCleaned;
+        }
+        if (activeProg !== 'PG' && [5, 6, 7].includes(sNum)) {
+          const { peGroups } = getElectiveConfig(currentSubs);
           const peSubIds = new Set(peGroups.flatMap(g => g.subjects.map(s => s._id)));
-          const labSubIds = new Set((semSubs || subjects)
+          const labSubIds = new Set(currentSubs
             .filter(sub => sub.subjectType === 'lab' || (sub.practicalHours || 0) > 0)
             .map(sub => sub._id));
           const cleaned = {};
           Object.entries(rawFixed).forEach(([divName, divTimings]) => {
+            if (!divTimings || typeof divTimings !== 'object') return;
             cleaned[divName] = {};
-            Object.entries(divTimings || {}).forEach(([subId, slots]) => {
+            Object.entries(divTimings).forEach(([subId, slots]) => {
+              if (!validIds.has(String(subId)) || !Array.isArray(slots)) return;
               if (!peSubIds.has(subId) || labSubIds.has(subId)) {
-                cleaned[divName][subId] = slots;
+                cleaned[divName][subId] = slots.filter(s => s && typeof s === 'object');
               }
             });
           });
           return cleaned;
         }
-        return rawFixed;
+        return normalizeFixedTimingsMap(rawFixed, validIds);
       };
 
+      // 6. Validate manual Theory & 2-hr Lab slots (UG Sem 1-4 Maths/Chem/Phys + Open Elective) across target semesters
+      const manualClashes = [];
+      const facSlotTracker = {};
+      if (activeProg !== 'PG') {
+        for (const semNum of targetSems) {
+          if (resolvedModes[semNum] !== 'dynamic') continue;
+          const semSubs = resolvedSubjects[semNum] || [];
+          const semDivs = allocatedBySem[semNum] || resolvedDivsRaw[semNum] || [];
+          const semFixed = resolvedFixed[semNum] || {};
+          const semMap = resolvedMappings[semNum] || {};
+          const semStart = resolvedStartTimes[semNum] || getDefaultStartTime(semNum);
+          const allowedTheoryForSem = semStart === '08:00'
+            ? new Set(['08:00', '09:00', '10:30', '11:30', '14:30', '15:30'])
+            : new Set(['09:00', '10:30', '11:30', '12:30', '14:30', '15:30']);
+          const allowedSatForSem = semStart === '08:00'
+            ? new Set(['08:00', '09:00', '10:30', '11:30'])
+            : new Set(['09:00', '10:30', '11:30', '12:30']);
+          const divSlotTracker = {};
+          const oeGroupSlotTracker = {};
+
+          semDivs.forEach(div => {
+            semSubs.forEach(sub => {
+              const isMcPhys = [1, 2, 3, 4].includes(semNum) && isMathematicsChemistryOrPhysics(sub, semNum);
+              const isOE = isOpenElectiveSubject(sub);
+              if (!isMcPhys && !isOE) return;
+              const slots = getFixedTimingSlots(semFixed, div.name, sub._id);
+              const theoryFacId = semMap[div.name]?.[sub._id]?.theory;
+
+              slots.forEach((slot, sIdx) => {
+                if (!slot?.day || !slot?.time || isNaValue(slot.day) || isNaValue(slot.time)) return;
+
+                const hourTimes = getOccupiedHourTimesForSlot(slot);
+                const slotLabel = slot.batch ? `Lab (${slot.batch})` : (isOE ? `Open Elective Slot ${sIdx + 1}` : `Credit ${sIdx + 1}`);
+                const subNameDisplay = sub.subjectCode || sub.subjectName;
+                const slotFacIds = Array.from(new Set(
+                  [theoryFacId, ...(slot.batch ? (slot.labAssistants || []) : [])].filter(Boolean)
+                ));
+
+                hourTimes.forEach(hourTime => {
+                  const allowedSet = slot.day === 'Saturday' ? allowedSatForSem : allowedTheoryForSem;
+                  if (!allowedSet.has(hourTime)) {
+                    manualClashes.push(`Sem ${semNum} Timing Error in ${div.name}: ${subNameDisplay} (${slotLabel}) on ${slot.day} at ${hourTime} is outside college timings (start ${semStart}).`);
+                  }
+                  const slotKey = `${slot.day}_${hourTime}`;
+                  const divKey = `${div.name}_${slotKey}`;
+                  const existingDivEntries = divSlotTracker[divKey] || [];
+                  const curIsBatch = Boolean(slot.batch && slot.batch !== 'Full Class');
+
+                  if (isOE) {
+                    const oeKey = `${div.name}_${sIdx}_${slotKey}`;
+                    const oeTimeKey = `${div.name}_${slotKey}`;
+                    if (oeGroupSlotTracker[oeTimeKey] && oeGroupSlotTracker[oeTimeKey].sIdx !== sIdx && oeGroupSlotTracker[oeTimeKey].subId === sub._id.toString()) {
+                      manualClashes.push(`Sem ${semNum} Duplicate Open Elective Slot in ${div.name}: ${subNameDisplay} has multiple credits assigned to ${slot.day} at ${hourTime}.`);
+                    }
+                    oeGroupSlotTracker[oeTimeKey] = { sIdx, subId: sub._id.toString(), key: oeKey };
+                  }
+
+                  existingDivEntries.forEach(prev => {
+                    const bothParallelOE = isOE && prev.isOE && prev.sIdx === sIdx && prev.subId !== sub._id.toString();
+                    const bothDifferentBatches =
+                      prev.subId !== sub._id.toString() && curIsBatch && prev.isBatch && slot.batch !== prev.batch;
+                    if (!bothDifferentBatches && !bothParallelOE) {
+                      manualClashes.push(`Sem ${semNum} Division Conflict in ${div.name}: ${subNameDisplay} (${slotLabel}) overlaps with ${prev.label} on ${slot.day} at ${hourTime}.`);
+                    }
+                  });
+                  divSlotTracker[divKey] = [
+                    ...existingDivEntries,
+                    { subId: sub._id.toString(), batch: slot.batch || '', isBatch: curIsBatch, isOE, sIdx, label: `${subNameDisplay} ${slotLabel}` }
+                  ];
+
+                  slotFacIds.forEach(fid => {
+                    const facKey = `${fid}_${slotKey}`;
+                    const facObj = faculties.find(f => f._id === fid);
+                    const holderLabel = `Sem ${semNum} ${div.name}`;
+                    const prevHolder = facSlotTracker[facKey];
+                    const sameCombinedOE = prevHolder && isOE && prevHolder.isOE && prevHolder.semNum === semNum && prevHolder.subId === sub._id.toString();
+                    if (prevHolder && prevHolder.holder !== holderLabel && !sameCombinedOE) {
+                      manualClashes.push(`Faculty Conflict: ${facObj?.name || 'Faculty'} is assigned on ${slot.day} at ${hourTime} in both ${prevHolder.holder} and ${holderLabel}.`);
+                    } else if (!prevHolder) {
+                      facSlotTracker[facKey] = { holder: holderLabel, semNum, subId: sub._id.toString(), isOE };
+                    }
+                  });
+                });
+              });
+            });
+          });
+        }
+
+        if (manualClashes.length > 0) {
+          alert("Cannot generate timetable. Please resolve manual slot conflicts:\n\n• " + manualClashes.join("\n• "));
+          return;
+        }
+      }
+
       if (genMode === 'priority') {
-        const prioritySem = cycle === 'odd' ? 1 : 2;
-        const semDivs = allDivisions[prioritySem] || divisions;
-        const semMapping = allFacultyMappings[prioritySem] || facultyMapping;
-        const semFixed = cleanFixedForSem(allFixedTimings[prioritySem] || fixedTimings, prioritySem, allSubjects[prioritySem] || subjects);
-        const semStartTime = allStartTimes[prioritySem] || (prioritySem === parseInt(config.semester) ? startTime : getDefaultStartTime(prioritySem));
+        const prioritySem = targetSems[0];
+        const semDivs = allocatedBySem[prioritySem] || resolvedDivsRaw[prioritySem] || [];
+        const semMapping = resolvedMappings[prioritySem] || {};
+        const priorityMode = resolvedModes[prioritySem] || 'dynamic';
+        const semFixed = cleanFixedForSem(resolvedFixed[prioritySem], prioritySem, resolvedSubjects[prioritySem], priorityMode);
+        const semStartTime = resolvedStartTimes[prioritySem] || getDefaultStartTime(prioritySem);
 
         const res = await api.post('/timetables/generate-ml', {
-          branch: config.branch,
+          branch: activeBranch,
           semester: prioritySem,
           facultyMapping: semMapping,
           divisions: semDivs,
           facultyMaxWorkloads,
           fixedTimings: semFixed,
-          entryMode: isEntryModeSupported(prioritySem, program) ? (allEntryModes[prioritySem] || entryMode) : 'dynamic',
-          program: program || 'UG',
+          entryMode: priorityMode,
+          program: activeProg,
           startTime: semStartTime
         });
 
         // Timetable is NOT automatically saved to MongoDB. User can preview and click "Save to Database".
         setProgress(100);
         setResult(res.data);
-        setBySemesterResults({
-          [prioritySem]: res.data.data
-        });
+        setBySemesterResults({ [prioritySem]: res.data.data });
         setPreviewSemester(prioritySem);
-        setShowPreview(false);
+        setShowPreview(true);
         setActiveTab('division');
         setShowViewModal(true);
       } else {
         // Grouped Generation
-        const semsToGenerate = getGroupedSemesters();
         const combinedMatrix = {};
         const combinedRawSchedules = {};
         const newBySemesterResults = {};
         let lastMessage = '';
 
-        for (let i = 0; i < semsToGenerate.length; i++) {
-          const semNum = semsToGenerate[i];
-          setProgress(30 + Math.floor((i / semsToGenerate.length) * 60));
+        for (let i = 0; i < targetSems.length; i++) {
+          const semNum = targetSems[i];
+          setProgress(30 + Math.floor((i / targetSems.length) * 60));
 
-          const semDivs = allDivisions[semNum] || divisions;
-          const semMapping = allFacultyMappings[semNum] || facultyMapping;
-          const semFixed = cleanFixedForSem(allFixedTimings[semNum] || fixedTimings, semNum, allSubjects[semNum] || subjects);
-          const semStartTime = allStartTimes[semNum] || (semNum === parseInt(config.semester) ? startTime : getDefaultStartTime(semNum));
+          const semDivs = allocatedBySem[semNum] || resolvedDivsRaw[semNum] || [];
+          const semMapping = resolvedMappings[semNum] || {};
+          const sMode = resolvedModes[semNum] || 'dynamic';
+          const semFixed = cleanFixedForSem(resolvedFixed[semNum], semNum, resolvedSubjects[semNum], sMode);
+          const semStartTime = resolvedStartTimes[semNum] || getDefaultStartTime(semNum);
 
-          // Provide previously generated in-memory schedules to backend for workload calculation
+          // Provide previously generated in-memory schedules to backend for conflict & workload calculation
           const inMem = Object.entries(newBySemesterResults).map(([s, data]) => ({
             semester: parseInt(s, 10),
+            program: activeProg,
             rawSchedules: data.rawSchedules
           }));
 
           const res = await api.post('/timetables/generate-ml', {
-            branch: config.branch,
+            branch: activeBranch,
             semester: semNum,
             facultyMapping: semMapping,
             divisions: semDivs,
             facultyMaxWorkloads,
             fixedTimings: semFixed,
-            entryMode: isEntryModeSupported(semNum, program) ? (allEntryModes[semNum] || entryMode) : 'dynamic',
-            program: program || 'UG',
+            entryMode: sMode,
+            program: activeProg,
             startTime: semStartTime,
             inMemoryTimetables: inMem
           });
 
           // In-memory collection only, not saved to MongoDB automatically
           if (res.data && res.data.data) {
-            Object.assign(combinedMatrix, res.data.data.matrix || {});
-            Object.assign(combinedRawSchedules, res.data.data.rawSchedules || {});
+            Object.entries(res.data.data.matrix || {}).forEach(([divKey, divVal]) => {
+              combinedMatrix[`Sem ${semNum} ${divKey}`] = divVal;
+            });
+            Object.entries(res.data.data.rawSchedules || {}).forEach(([divKey, sched]) => {
+              combinedRawSchedules[`Sem ${semNum} ${divKey}`] = sched;
+            });
             newBySemesterResults[semNum] = res.data.data;
             lastMessage = res.data.message;
           }
@@ -1233,8 +2096,8 @@ const GenerateTimetable = () => {
           }
         });
         setBySemesterResults(newBySemesterResults);
-        setPreviewSemester(semsToGenerate[0]);
-        setShowPreview(false);
+        setPreviewSemester(targetSems[0]);
+        setShowPreview(true);
         setActiveTab('division');
         setShowViewModal(true);
       }
@@ -1285,6 +2148,7 @@ const GenerateTimetable = () => {
       Monday: {}, Tuesday: {}, Wednesday: {}, Thursday: {}, Friday: {}, Saturday: {}
     };
     sessions.forEach(s => {
+      if (!s || !s.day || !grid[s.day] || !s.startTime || !s.subject) return;
       const sub = subjects.find(sub => sub._id === s.subject._id) || s.subject;
       const rm = rooms.find(r => r._id === s.room?._id) || s.room;
       grid[s.day][s.startTime] = {
@@ -1342,45 +2206,35 @@ const GenerateTimetable = () => {
     return 16; // Assistant Professor default
   };
 
-  const isMathematicsOrChemistryForCSE = (sub) => {
-    if (!sub) return false;
-    const currentBranch = (config.branch || 'CSE').toUpperCase();
-    if (currentBranch !== 'CSE') return false;
 
-    const subNameLower = (sub.subjectName || '').toLowerCase();
-    const subCodeLower = (sub.subjectCode || '').toLowerCase();
-    const subDeptLower = (sub.department || '').toLowerCase();
-
-    const isMath = subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math') || subCodeLower.includes('ma1') || subCodeLower.includes('ma2');
-    const isChemistry = subNameLower.includes('chemistry') || subNameLower.includes('chem') || subCodeLower.includes('che') || subDeptLower.includes('chemistry') || subDeptLower.includes('chem') || subCodeLower.includes('ch1');
-
-    return isMath || isChemistry;
-  };
-
-  const getFacultyOptionsForSubject = (divName, subjectId, type, labIndex) => {
+  const getFacultyOptionsForSubject = (divName, subjectId, type, labIndex, selectedTeacherId = null, excludeTeacherId = null) => {
      const sub = subjects.find(s => s._id === subjectId);
      const requiredHours = type === 'theory' 
          ? ((sub.lectureHours || 0) + (sub.tutorialHours || 0))
-         : (sub.practicalHours || 0);
+         : (sub.practicalHours || (isMinorProject1Subject(sub, config.semester, program || 'UG') ? 2 : 0));
          
-     const dynamicWorkloads = calculateDynamicWorkloadsFrom(facultyMapping);
-     
-     // Filter faculties by department/name for Maths, Physics, Chemistry and Computer Science
+     // Filter faculties by department/name for Physical Education/Yoga, Maths, Physics, Chemistry and Computer Science
      let filteredFaculties = faculties;
      if (sub) {
        const subNameLower = (sub.subjectName || '').toLowerCase();
        const subCodeLower = (sub.subjectCode || '').toLowerCase();
        const subDeptLower = (sub.department || '').toLowerCase();
 
-       const isMath = subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math');
-       const isPhysics = subNameLower.includes('physics') || subNameLower.includes('phys') || subCodeLower.includes('phy') || subDeptLower.includes('physics') || subDeptLower.includes('phys');
-       const isChemistry = subNameLower.includes('chemistry') || subNameLower.includes('chem') || subCodeLower.includes('che') || subDeptLower.includes('chemistry') || subDeptLower.includes('chem');
-       const isElectrical = subNameLower.includes('electrical') || subNameLower.includes('electronics') || subCodeLower.includes('ee1') || subCodeLower.includes('esc142') || subCodeLower.includes('esc243') || subCodeLower.includes('eee') || subCodeLower.includes('ece') || subDeptLower.includes('elect') || subDeptLower.includes('eee');
+       const isPhysEdOrYoga = isPhysicalEducationOrYogaSubject(sub);
+       const isMath = !isPhysEdOrYoga && (subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math'));
+       const isPhysics = !isPhysEdOrYoga && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || subCodeLower.includes('phy') || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
+       const isChemistry = !isPhysEdOrYoga && (subNameLower.includes('chemistry') || subNameLower.includes('chem') || subCodeLower.includes('che') || subDeptLower.includes('chemistry') || subDeptLower.includes('chem'));
+       const isElectrical = !isPhysEdOrYoga && (subNameLower.includes('electrical') || subNameLower.includes('electronics') || subCodeLower.includes('ee1') || subCodeLower.includes('esc142') || subCodeLower.includes('esc243') || subCodeLower.includes('eee') || subCodeLower.includes('ece') || subDeptLower.includes('elect') || subDeptLower.includes('eee'));
 
-       if (isMath) {
+       if (isPhysEdOrYoga) {
+         filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('physical education'));
+       } else if (isMath) {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('math'));
        } else if (isPhysics) {
-         filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('phys'));
+         filteredFaculties = faculties.filter(f => {
+           const dept = (f.department || '').toLowerCase();
+           return dept.includes('phys') && !dept.includes('physical');
+         });
        } else if (isChemistry) {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('chem') || (f.department || '').toLowerCase().includes('chemistry'));
        } else if (isElectrical) {
@@ -1389,16 +2243,20 @@ const GenerateTimetable = () => {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('cse') || (f.department || '').toLowerCase().includes('computer') || (f.department || '').toLowerCase().includes('other'));
        }
      }
+
+     if (excludeTeacherId) {
+       filteredFaculties = filteredFaculties.filter(f => f._id !== excludeTeacherId);
+     }
          
      return filteredFaculties.map(f => {
-       const dynamicAllocated = dynamicWorkloads[f._id] || 0;
-       const otherWorkload = getTeacherOtherSemestersWorkload(f, config.semester);
-       const totalUsed = otherWorkload + dynamicAllocated;
+        const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
        const max = getFacultyMaxWorkload(f._id);
        
-       const isCurrentlySelected = type === 'theory' 
-            ? facultyMapping[divName]?.[subjectId]?.theory === f._id
-            : facultyMapping[divName]?.[subjectId]?.lab?.[labIndex] === f._id;
+       const isCurrentlySelected = (selectedTeacherId !== null && selectedTeacherId !== undefined)
+            ? selectedTeacherId === f._id
+            : (type === 'theory' 
+                ? facultyMapping[divName]?.[subjectId]?.theory === f._id
+                : facultyMapping[divName]?.[subjectId]?.lab?.[labIndex] === f._id);
             
        let isFull = false;
        if (!isCurrentlySelected) {
@@ -1413,16 +2271,15 @@ const GenerateTimetable = () => {
      });
   };
 
-  const getLabAssistant2Options = (divName, subjectId) => {
+  const getLabAssistant2Options = (divName, subjectId, explicitLabAsst1Id = null) => {
     const sub = subjects.find(s => s._id === subjectId);
     if (!sub) return [];
 
-    const requiredHours = sub.practicalHours || 0;
-    const dynamicWorkloads = calculateDynamicWorkloadsFrom(facultyMapping);
+    const requiredHours = sub.practicalHours || (isMinorProject1Subject(sub, config.semester, program || 'UG') ? 2 : 0);
 
-    // Get Lab Assistant 1 (theory teacher) to exclude from options
+    // Get Lab Assistant 1 (theory teacher or manual Lab Assistant 1) to exclude from options
     const theorySub = findCorrespondingTheorySubject(sub, subjects);
-    const labAssistant1Id = theorySub ? (facultyMapping[divName]?.[theorySub._id]?.theory) : null;
+    const labAssistant1Id = (theorySub ? (facultyMapping[divName]?.[theorySub._id]?.theory) : null) || explicitLabAsst1Id || null;
 
     const rankingInfo = historicalRankings[subjectId];
     const hasHistorical = rankingInfo && rankingInfo.hasHistoricalRecords && Array.isArray(rankingInfo.rankings) && rankingInfo.rankings.length > 0;
@@ -1437,9 +2294,7 @@ const GenerateTimetable = () => {
           const f = faculties.find(fac => fac._id === r.teacherId);
           if (!f) return null;
 
-          const dynamicAllocated = dynamicWorkloads[f._id] || 0;
-          const otherWorkload = getTeacherOtherSemestersWorkload(f, config.semester);
-          const totalUsed = otherWorkload + dynamicAllocated;
+          const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
           const max = getFacultyMaxWorkload(f._id);
 
           const isCurrentlySelected = facultyMapping[divName]?.[subjectId]?.lab?.[1] === f._id;
@@ -1464,15 +2319,21 @@ const GenerateTimetable = () => {
       
       const subNameLower = (sub.subjectName || '').toLowerCase();
       const subDeptLower = (sub.department || '').toLowerCase();
-      const isMath = subNameLower.includes('math') || subDeptLower.includes('math');
-      const isPhysics = subNameLower.includes('phys') || subDeptLower.includes('phys');
-      const isChemistry = subNameLower.includes('chem') || subDeptLower.includes('chem');
-      const isElectrical = subNameLower.includes('elect') || subDeptLower.includes('eee');
+      const isPhysEdOrYoga = isPhysicalEducationOrYogaSubject(sub);
+      const isMath = !isPhysEdOrYoga && (subNameLower.includes('math') || subDeptLower.includes('math'));
+      const isPhysics = !isPhysEdOrYoga && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
+      const isChemistry = !isPhysEdOrYoga && (subNameLower.includes('chem') || subDeptLower.includes('chem'));
+      const isElectrical = !isPhysEdOrYoga && (subNameLower.includes('elect') || subDeptLower.includes('eee'));
 
-      if (isMath) {
+      if (isPhysEdOrYoga) {
+        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('physical education'));
+      } else if (isMath) {
         filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('math'));
       } else if (isPhysics) {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('phys'));
+        filteredFaculties = filteredFaculties.filter(f => {
+          const dept = (f.department || '').toLowerCase();
+          return dept.includes('phys') && !dept.includes('physical');
+        });
       } else if (isChemistry) {
         filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('chem'));
       } else if (isElectrical) {
@@ -1482,9 +2343,7 @@ const GenerateTimetable = () => {
       }
 
       candidateList = filteredFaculties.map(f => {
-        const dynamicAllocated = dynamicWorkloads[f._id] || 0;
-        const otherWorkload = getTeacherOtherSemestersWorkload(f, config.semester);
-        const totalUsed = otherWorkload + dynamicAllocated;
+        const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
         const max = getFacultyMaxWorkload(f._id);
 
         const isCurrentlySelected = facultyMapping[divName]?.[subjectId]?.lab?.[1] === f._id;
@@ -1526,6 +2385,17 @@ const GenerateTimetable = () => {
               program: program || 'UG',
               startTime: semStartTime
             });
+            await api.post('/timetables/inputs', {
+              semester: semNum,
+              branch: config.branch || 'CSE',
+              program: program || 'UG',
+              entryMode: allEntryModes[semNum] || entryMode,
+              startTime: semStartTime,
+              semBatchCount: allSemBatchCounts[semNum] || semBatchCount,
+              divisions: allDivisions[semNum] || divisions,
+              facultyMapping: allFacultyMappings[semNum] || facultyMapping,
+              fixedTimings: allFixedTimings[semNum] || fixedTimings
+            });
           }
         }
       } else if (result.data.rawSchedules) {
@@ -1539,9 +2409,21 @@ const GenerateTimetable = () => {
           program: program || 'UG',
           startTime: semStartTime
         });
+        await api.post('/timetables/inputs', {
+          semester: targetSem,
+          branch: config.branch || 'CSE',
+          program: program || 'UG',
+          entryMode: allEntryModes[targetSem] || entryMode,
+          startTime: semStartTime,
+          semBatchCount: allSemBatchCounts[targetSem] || semBatchCount,
+          divisions: allDivisions[targetSem] || divisions,
+          facultyMapping: allFacultyMappings[targetSem] || facultyMapping,
+          fixedTimings: allFixedTimings[targetSem] || fixedTimings
+        });
       }
       setIsSavedToDb(true);
       setShowPreview(true);
+      await fetchFaculties();
     } catch (error) {
       console.error('Failed to save timetables:', error);
       alert('Failed to save timetables: ' + (error.response?.data?.error || error.message));
@@ -1989,10 +2871,10 @@ const GenerateTimetable = () => {
                 {isEntryModeSupported(config.semester, program) && (
                   entryMode === 'dynamic'
                     ? (program === 'PG'
-                        ? "Dynamic Entry: Subjects are scheduled automatically by AI. Configure custom slots below if needed."
-                        : [5, 6, 7].includes(parseInt(config.semester))
-                          ? "Dynamic Entry: Program Electives auto-scheduled by AI. Day & Time slots active for labs and subjects with labs. Configure other custom slots below if needed."
-                          : "Dynamic Entry: Day & Time slots are active for Mathematics & Chemistry only (CSE). Configure other custom slots below if needed.")
+                        ? "Dynamic Entry: Subjects and labs are scheduled automatically by AI. Configure custom slots below if needed."
+                        : [1, 2, 3, 4].includes(parseInt(config.semester))
+                          ? "Dynamic Entry: Day & Time slots are active for Mathematics, Chemistry & Physics (Semesters 1–4). All other subjects and lab rooms are automatically scheduled by AI."
+                          : "Dynamic Entry: All subjects, labs and lab rooms are scheduled automatically by AI.")
                     : "Static Entry: Set day & time slots beside each subject in the Map Faculty section, or configure custom slot timings below."
                 )}
                 {(() => {
@@ -2075,7 +2957,7 @@ const GenerateTimetable = () => {
                             onChange={e => handleElectiveGroupTimingChange(oeGroup.subjects, idx, 'day', e.target.value)}
                           >
                             <option value="">Day</option>
-                            <option value="N/A">N/A</option>
+                            <option value="N/A">{entryMode === 'dynamic' ? 'NA' : 'N/A'}</option>
                             <option value="Monday">Mon</option>
                             <option value="Tuesday">Tue</option>
                             <option value="Wednesday">Wed</option>
@@ -2092,7 +2974,7 @@ const GenerateTimetable = () => {
                             onChange={e => handleElectiveGroupTimingChange(oeGroup.subjects, idx, 'time', e.target.value)}
                           >
                             <option value="">Time</option>
-                            <option value="N/A">N/A</option>
+                            <option value="N/A">{entryMode === 'dynamic' ? 'NA' : 'N/A'}</option>
                             {["08:00", "09:00", "10:30", "11:30", "12:30", "14:30", "15:30"].map(t => <option key={t} value={t}>{t}</option>)}
                           </select>
                         </div>
@@ -2601,6 +3483,9 @@ const GenerateTimetable = () => {
                                           {isLab ? labBatchLabel : (cell.subject?.subjectCode || '')}
                                           {roomString ? ` (${isLab ? roomString : `R N ${roomString}`})` : ''}
                                         </div>
+                                        {isLab && cell.pairLabel && (
+                                          <div className="text-[9px] font-bold text-indigo-700">Batches: {cell.pairLabel}</div>
+                                        )}
                                         {isLab && cell.startTime && cell.endTime && (
                                           <div className="text-[9px] font-semibold text-gray-600">{cell.startTime}–{cell.endTime}</div>
                                         )}
@@ -2631,9 +3516,21 @@ const GenerateTimetable = () => {
                               {currentSubjects.map(sub => {
                                 const instructors = [];
                                 const map = (currentMapping[division.divisionName] || {})[sub._id] || {};
-                                if (map.theory) {
+                                const previewFixedSlots = (allFixedTimings[previewSemester]?.[division.divisionName] || fixedTimings[division.divisionName] || {})[sub._id] || [];
+                                const isPreviewDynMinor1 = (allEntryModes[previewSemester] || entryMode) === 'dynamic' && isMinorProject1Subject(sub, previewSemester, program || 'UG');
+                                if (map.theory && !isPreviewDynMinor1) {
                                   const fac = faculties.find(f => f._id === map.theory);
                                   if (fac) instructors.push(fac.name);
+                                }
+                                if (Array.isArray(previewFixedSlots) && previewFixedSlots.length > 0) {
+                                  previewFixedSlots.forEach(sl => {
+                                    (sl?.labAssistants || []).forEach(id => {
+                                      if (id) {
+                                        const fac = faculties.find(f => f._id === id);
+                                        if (fac && !instructors.includes(fac.name)) instructors.push(fac.name);
+                                      }
+                                    });
+                                  });
                                 }
                                 if (map.lab && map.lab.length > 0) {
                                   map.lab.forEach(id => {
@@ -2915,9 +3812,9 @@ const GenerateTimetable = () => {
                           {entryMode === 'dynamic' 
                             ? (program === 'PG'
                                 ? 'Dynamic Entry: Subjects and labs are scheduled automatically by AI. Switch to Static Entry to pin custom day and time slots.'
-                                : [5, 6, 7].includes(parseInt(config.semester))
-                                  ? 'Dynamic Entry: Program Electives are auto-scheduled by AI. Day & Time dropdowns available for labs and core subjects. Switch to Static Entry for full manual control.'
-                                  : 'Dynamic Entry: Day and Time dropdowns enabled for Mathematics and Chemistry for CSE only. Other subjects are scheduled automatically.')
+                                : [1, 2, 3, 4].includes(parseInt(config.semester))
+                                  ? 'Dynamic Entry: Day and Time dropdowns enabled for Mathematics, Chemistry and Physics (Semesters 1–4). All other subjects and lab rooms are scheduled automatically.'
+                                  : 'Dynamic Entry: All subjects, labs and lab rooms are scheduled automatically by AI. Switch to Static Entry for manual scheduling.')
                             : 'Static Entry: Day and Time dropdowns enabled for every subject for strict manual schedule entry.'}
                         </p>
                       </div>
@@ -2958,7 +3855,10 @@ const GenerateTimetable = () => {
                       
                       <div className="space-y-4">
                         {subjects.map(sub => {
-                          const isMixed = hasTheory(sub) && hasLab(sub);
+                          const semNum = parseInt(config.semester, 10);
+                          const isDynMinorProj1 = entryMode === 'dynamic' && isMinorProject1Subject(sub, semNum, program || 'UG');
+                          const isMajorProjSub = (program || 'UG') !== 'PG' && semNum === 7 && ((sub.subjectCode || '').toUpperCase().includes('22UCSL702') || (sub.subjectName || '').toLowerCase().includes('major project'));
+                          const isMixed = !isDynMinorProj1 && hasTheory(sub) && hasLab(sub);
                           return (
                             <div key={sub._id} className="p-5 bg-gray-50/50 rounded-xl border border-gray-200 hover:border-indigo-200 transition-colors">
                               <div className="flex flex-col md:flex-row md:items-start gap-6">
@@ -2974,7 +3874,7 @@ const GenerateTimetable = () => {
                                     <span>P: {sub.practicalHours}</span>
                                     <span>Cr: {sub.credits}</span>
                                   </div>
-                                  {hasLab(sub) && !sub.isFullClassLab && (
+                                  {hasLab(sub) && !sub.isFullClassLab && !isMathsSubject(sub, semNum, program || 'UG') && !isMajorProjSub && !isDynMinorProj1 && (
                                     <div className="flex items-center gap-1.5 mt-2">
                                       <span className="text-[9px] text-gray-400 font-semibold uppercase tracking-wider">Batches:</span>
                                       <select
@@ -2991,8 +3891,8 @@ const GenerateTimetable = () => {
                                 {/* Faculty Selectors */}
                                 <div className="md:w-2/3 grid grid-cols-1 md:grid-cols-2 gap-4">
                                   {/* Theory */}
-                                  {(sub.lectureHours > 0 || sub.tutorialHours > 0) && (
-                                    <div className={sub.practicalHours > 0 ? "" : "md:col-span-2"}>
+                                  {(sub.lectureHours > 0 || sub.tutorialHours > 0) && !isDynMinorProj1 && (
+                                    <div className="md:col-span-2">
                                       <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-1">Theory Faculty</label>
                                       <Select
                                         options={getFacultyOptionsForSubject(div.name, sub._id, 'theory')}
@@ -3013,10 +3913,11 @@ const GenerateTimetable = () => {
 
                               {/* Day + Time Dropdowns for Supported Semesters */}
                               {isEntryModeSupported(config.semester, program) && (() => {
-                                const theorySlotCount = (sub.lectureHours || 0);
-                                const hasLabSlot = (sub.practicalHours || 0) > 0 || sub.subjectType === 'lab';
-                                const semNum = parseInt(config.semester);
-                                const showTheorySlots = theorySlotCount > 0 && (entryMode === 'static' || (program !== 'PG' && isMathematicsOrChemistryForCSE(sub)));
+                                const hasLabSlot = (sub.practicalHours || 0) > 0 || sub.subjectType === 'lab' || isDynMinorProj1;
+                                const isManualSub = (program || 'UG') !== 'PG' && [1, 2, 3, 4].includes(semNum) && isMathematicsChemistryOrPhysics(sub, semNum);
+                                const isSpecialDynamic = entryMode === 'dynamic' && isManualSub;
+                                const theorySlotCount = getTheorySlotCountForSubject(sub, semNum, entryMode, program);
+                                const showTheorySlots = theorySlotCount > 0 && (entryMode === 'static' || isSpecialDynamic);
                                 const showLabSlot = hasLabSlot;
                                 if (!showTheorySlots && !showLabSlot) return null;
                                 const getLabTimeOptions = (semStart, day) => {
@@ -3030,159 +3931,305 @@ const GenerateTimetable = () => {
                                 const addTwoHours = (t) => { const [h, m] = t.split(':').map(Number); const total = h * 60 + m + 120; return `${String(Math.floor(total / 60)).padStart(2,'0')}:${String(total % 60).padStart(2,'0')}`; };
                                 const labSlotIndex = theorySlotCount; // Lab slot stored after theory slots
                                 const labBatchNames = showLabSlot
-                                  ? getLabBatchNames(sub, div.name, semNum, program)
+                                  ? getLabBatchNames(sub, div.name, semNum, program, entryMode)
                                   : [];
-                                const totalSlots = (showTheorySlots ? theorySlotCount : 0) + labBatchNames.length;
+                                const labSessionsPerBatch = isSpecialDynamic && showLabSlot
+                                  ? Math.max(1, Math.ceil((Number(sub.practicalHours) || 0) / 2))
+                                  : (showLabSlot ? 1 : 0);
+                                const numTheorySessions = theorySlotCount;
+                                const totalSlots = (showTheorySlots ? numTheorySessions : 0) + (labBatchNames.length * labSessionsPerBatch);
+                                const hasBatchDetails = labBatchNames.some(b => b !== 'Full Class');
+
+                                const renderTheorySlotCard = (i) => {
+                                  const clashMsg = isSpecialDynamic ? checkManualSlotClash(div.name, sub._id, i) : null;
+                                  return (
+                                    <div key={`theory-${i}`} className={`bg-white p-2.5 rounded-lg border shadow-xs flex flex-col gap-1.5 ${clashMsg ? 'border-red-300 bg-red-50/20' : (isSpecialDynamic ? 'border-indigo-200' : 'border-indigo-100')}`}>
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[10px] font-bold text-gray-700 flex items-center gap-1">
+                                          {isSpecialDynamic ? `Credit ${i + 1}` : (hasLabSlot ? `Theory Slot ${i + 1}` : `Slot ${i + 1}`)}
+                                          {isSpecialDynamic && (
+                                            <span className="text-[9px] bg-indigo-50 text-indigo-600 px-1.5 py-0.2 rounded border border-indigo-200 font-bold">1 hr</span>
+                                          )}
+                                        </span>
+                                        {clashMsg && (
+                                          <span className="text-[9px] text-red-600 font-semibold bg-red-100/80 px-1 rounded flex items-center gap-0.5" title={clashMsg}>
+                                            <FiAlertTriangle className="text-[10px]" /> Clash
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex gap-1.5">
+                                        <select
+                                          className={`w-1/2 p-1.5 bg-gray-50 border rounded text-xs font-medium outline-none text-gray-800 ${clashMsg ? 'border-red-400 focus:border-red-500' : 'border-gray-200 focus:border-indigo-500'}`}
+                                          value={fixedTimings[div.name]?.[sub._id]?.[i]?.day || ''}
+                                          onChange={e => handleFixedTimingChange(div.name, sub._id, i, 'day', e.target.value)}
+                                        >
+                                          <option value="">Day</option>
+                                          <option value="N/A">{entryMode === 'dynamic' ? 'NA' : 'N/A'}</option>
+                                          <option value="Monday">Mon</option>
+                                          <option value="Tuesday">Tue</option>
+                                          <option value="Wednesday">Wed</option>
+                                          <option value="Thursday">Thu</option>
+                                          <option value="Friday">Fri</option>
+                                          <option value="Saturday">Sat</option>
+                                        </select>
+                                        <select
+                                          className={`w-1/2 p-1.5 bg-gray-50 border rounded text-xs font-medium outline-none text-gray-800 ${clashMsg ? 'border-red-400 focus:border-red-500' : 'border-gray-200 focus:border-indigo-500'}`}
+                                          value={fixedTimings[div.name]?.[sub._id]?.[i]?.time || ''}
+                                          onChange={e => handleFixedTimingChange(div.name, sub._id, i, 'time', e.target.value)}
+                                        >
+                                          <option value="">Time</option>
+                                          <option value="N/A">{entryMode === 'dynamic' ? 'NA' : 'N/A'}</option>
+                                          {Array.from(new Set([
+                                            ...(startTime === '08:00'
+                                              ? ["08:00", "09:00", "10:30", "11:30", "14:30", "15:30"]
+                                              : ["09:00", "10:30", "11:30", "12:30", "14:30", "15:30"]),
+                                            ...(fixedTimings[div.name]?.[sub._id]?.[i]?.time ? [fixedTimings[div.name][sub._id][i].time] : [])
+                                          ])).sort().map(t => (
+                                            <option key={t} value={t}>{isSpecialDynamic ? formatSlotLabel(t) : t}</option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                      {clashMsg && (
+                                        <span className="text-[9px] text-red-600 font-medium leading-tight">
+                                          {clashMsg}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                };
+
+                                const pairwiseMeta = getSem56PairwiseLabMeta(subjects, semNum, entryMode, program);
+                                const isPairwiseSem56 = showLabSlot && pairwiseMeta.isActive && pairwiseMeta.labIds.has(String(sub._id));
+                                const pairwiseCombos = isPairwiseSem56 ? pairwiseMeta.getLabOrderForSubject(sub._id, div.name) : null;
+
+                                const renderLabBatchCard = (batchName, batchIndex, sessIdx = 0, pairInfo = null) => {
+                                  const slotIndex = labSlotIndex + (batchIndex * labSessionsPerBatch) + sessIdx;
+                                  const batchTiming = fixedTimings[div.name]?.[sub._id]?.[slotIndex] || {};
+                                  const labTimeOptions = getLabTimeOptions(startTime, batchTiming.day);
+                                  const allowManualLabDropdowns = entryMode === 'static' || isSpecialDynamic;
+                                  const labClashMsg = isSpecialDynamic ? checkManualSlotClash(div.name, sub._id, slotIndex) : null;
+                                  return (
+                                    <div key={`lab-${batchName}-${sessIdx}`} className={`bg-white p-2.5 rounded-lg border shadow-xs flex flex-col gap-1.5 ${labClashMsg ? 'border-red-300 bg-red-50/20' : 'border-purple-200'}`}>
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="text-[10px] font-bold text-purple-700 flex items-center gap-1">
+                                          {pairInfo
+                                            ? `Lab Slot ${pairInfo.slotNum}: ${pairInfo.pairLabel} (${sub.subjectName} · ${pairInfo.batch})`
+                                            : `${sub.subjectName} · ${batchName === 'Full Class' ? 'Full Class' : batchName}${labSessionsPerBatch > 1 ? ` (Lab ${sessIdx + 1})` : ''}`}
+                                          <span className="text-[9px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">2 hrs</span>
+                                        </span>
+                                        {labClashMsg && (
+                                          <span className="text-[9px] text-red-600 font-semibold bg-red-100/80 px-1 rounded flex items-center gap-0.5" title={labClashMsg}>
+                                            <FiAlertTriangle className="text-[10px]" /> Clash
+                                          </span>
+                                        )}
+                                      </div>
+                                      {allowManualLabDropdowns ? (
+                                        <div className="flex gap-1.5">
+                                          <select
+                                            className={`w-1/2 p-1.5 bg-gray-50 border rounded text-xs font-medium outline-none text-gray-800 ${labClashMsg ? 'border-red-400 focus:border-red-500' : 'border-purple-200 focus:border-purple-500'}`}
+                                            value={batchTiming.day || ''}
+                                            onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'day', e.target.value, batchName)}
+                                          >
+                                            <option value="">Day</option>
+                                            {entryMode === 'dynamic' && <option value="N/A">NA</option>}
+                                            <option value="Monday">Mon</option>
+                                            <option value="Tuesday">Tue</option>
+                                            <option value="Wednesday">Wed</option>
+                                            <option value="Thursday">Thu</option>
+                                            <option value="Friday">Fri</option>
+                                            <option value="Saturday">Sat</option>
+                                          </select>
+                                          <select
+                                            className={`w-1/2 p-1.5 bg-gray-50 border rounded text-xs font-medium outline-none text-gray-800 ${labClashMsg ? 'border-red-400 focus:border-red-500' : 'border-purple-200 focus:border-purple-500'}`}
+                                            value={batchTiming.time || ''}
+                                            onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'time', e.target.value, batchName)}
+                                          >
+                                            <option value="">Time (2-hr slot)</option>
+                                            {entryMode === 'dynamic' && <option value="N/A">NA</option>}
+                                            {Array.from(new Set([
+                                              ...labTimeOptions,
+                                              ...(batchTiming.time ? [batchTiming.time] : [])
+                                            ])).sort().map(t => (
+                                              <option key={t} value={t}>{t} – {addTwoHours(t)}</option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      ) : (
+                                        <div className="flex items-center justify-between px-2.5 py-1.5 bg-indigo-50/70 border border-indigo-200/60 rounded-md text-[10px] text-indigo-800 font-semibold mb-1">
+                                          <span className="flex items-center gap-1.5">
+                                            <FiClock className="text-indigo-600" /> Auto-Scheduled Day & Time
+                                          </span>
+                                          <span className="text-[9px] bg-indigo-200/80 text-indigo-900 px-1.5 py-0.5 rounded font-bold">2 Consecutive Hours</span>
+                                        </div>
+                                      )}
+                                      {labClashMsg && (
+                                        <span className="text-[9px] text-red-600 font-medium leading-tight">
+                                          {labClashMsg}
+                                        </span>
+                                      )}
+                                      {(batchName !== 'Full Class' || isManualLabAssistant1Subject(sub)) && (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+                                          {/* Lab Assistant 1 - manual dropdown for standalone labs/projects, auto from theory faculty otherwise */}
+                                          <label className="block text-[9px] font-semibold text-gray-500">
+                                            Lab Assistant 1
+                                            {isManualLabAssistant1Subject(sub) ? (
+                                              <>
+                                                <span className="ml-1 text-[8px] bg-indigo-50 text-indigo-700 px-1 rounded border border-indigo-200 font-semibold">Manual</span>
+                                                {(() => {
+                                                  const selectedAsst1Id = batchTiming.labAssistants?.[0] || '';
+                                                  const selectedAsst2Id = batchTiming.labAssistants?.[1] || '';
+                                                  const asst1Options = getFacultyOptionsForSubject(div.name, sub._id, 'lab', 0, selectedAsst1Id, selectedAsst2Id);
+                                                  return (
+                                                    <Select
+                                                      options={asst1Options}
+                                                      value={asst1Options.find(o => o.value === selectedAsst1Id) || null}
+                                                      onChange={selected => {
+                                                        const assistants = [...(batchTiming.labAssistants || ['', ''])];
+                                                        assistants[0] = selected ? selected.value : '';
+                                                        if (assistants[0] && assistants[1] === assistants[0]) {
+                                                          assistants[1] = '';
+                                                        }
+                                                        handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
+                                                      }}
+                                                      placeholder="Asst 1 (Select)..."
+                                                      isSearchable
+                                                      isClearable
+                                                      className="text-[10px] mt-0.5"
+                                                      menuPortalTarget={document.body}
+                                                      styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }), control: base => ({ ...base, minHeight: 28, fontSize: 10 }) }}
+                                                    />
+                                                  );
+                                                })()}
+                                              </>
+                                            ) : (
+                                              <>
+                                                <span className="ml-1 text-[8px] bg-blue-50 text-blue-600 px-1 rounded border border-blue-200 font-semibold">Auto</span>
+                                                {(() => {
+                                                  const theorySub2 = findCorrespondingTheorySubject(sub, subjects);
+                                                  const theoryId2 = theorySub2 ? facultyMapping[div.name]?.[theorySub2._id]?.theory : facultyMapping[div.name]?.[sub._id]?.theory;
+                                                  const theoryT2 = faculties.find(f => f._id === theoryId2);
+                                                  return (
+                                                    <div className="mt-0.5 w-full px-2 py-1 bg-blue-50 border border-blue-200 rounded text-[10px] font-semibold text-blue-900 min-h-[28px] flex items-center">
+                                                      {theoryT2 ? theoryT2.name : <span className="text-gray-400 italic font-normal">Theory not assigned</span>}
+                                                    </div>
+                                                  );
+                                                })()}
+                                              </>
+                                            )}
+                                          </label>
+                                          {/* Lab Assistant 2 - ranked dropdown from allotment history */}
+                                          <label className="block text-[9px] font-semibold text-gray-500">
+                                            Lab Assistant 2
+                                            <span className="ml-1 text-[8px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">Ranked</span>
+                                            <Select
+                                              options={getLabAssistant2Options(div.name, sub._id, batchTiming.labAssistants?.[0] || null)}
+                                              value={getLabAssistant2Options(div.name, sub._id, batchTiming.labAssistants?.[0] || null).find(o => o.value === (batchTiming.labAssistants?.[1] || '')) || null}
+                                              onChange={selected => {
+                                                const assistants = [...(batchTiming.labAssistants || ['', ''])];
+                                                assistants[1] = selected ? selected.value : '';
+                                                handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
+                                              }}
+                                              placeholder="Asst 2 (Ranked)..."
+                                              isSearchable
+                                              isClearable
+                                              className="text-[10px] mt-0.5"
+                                              menuPortalTarget={document.body}
+                                              styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }), control: base => ({ ...base, minHeight: 28, fontSize: 10 }) }}
+                                            />
+                                          </label>
+                                          {entryMode === 'static' ? (
+                                            <label className="block text-[9px] font-semibold text-gray-500">
+                                              Lab Room
+                                              <select
+                                                className="mt-0.5 w-full p-1.5 bg-gray-50 border border-purple-200 rounded text-[10px] font-medium outline-none focus:border-purple-500 text-gray-800"
+                                                value={batchTiming.labRoom || ''}
+                                                onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'labRoom', e.target.value, batchName)}
+                                              >
+                                                <option value="">— select room —</option>
+                                                {labs.map(lab => (
+                                                  <option key={lab._id} value={lab._id}>{lab.labName}</option>
+                                                ))}
+                                              </select>
+                                            </label>
+                                          ) : (
+                                            <div className="flex flex-col justify-center sm:col-span-2">
+                                              <span className="block text-[9px] font-semibold text-gray-500">
+                                                Lab Room
+                                                <span className="ml-1 text-[8px] bg-emerald-50 text-emerald-600 px-1 rounded border border-emerald-200 font-semibold">Auto</span>
+                                              </span>
+                                              <div className="mt-0.5 px-2 py-1 bg-emerald-50/70 border border-emerald-200/80 rounded text-[10px] font-bold text-emerald-900 min-h-[28px] flex items-center justify-between gap-2">
+                                                <span className="truncate">Auto-Allocated Room</span>
+                                                <span className="text-[8px] bg-emerald-200/80 text-emerald-950 px-1.5 py-0.5 rounded font-semibold shrink-0">MongoDB Verified</span>
+                                              </div>
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                };
+
                                 return (
                                   <div className="mt-4 pt-3 border-t border-gray-200/80 bg-white/60 -mx-5 -mb-5 p-4 rounded-b-xl">
-                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
-                                      <label className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
-                                        <FiClock className="text-indigo-600" /> Day & Time Slots ({totalSlots} slot{totalSlots > 1 ? 's' : ''} • {sub.credits || totalSlots} Credit{totalSlots > 1 ? 's' : ''})
-                                      </label>
-                                      <span className="text-[10px] text-gray-500 font-medium">
-                                        {entryMode === 'static' ? '• Fixed timings for Static Entry' : '• Optional fixed timings for Dynamic Entry'}
-                                      </span>
-                                    </div>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                                      {/* Theory slots – one per lecture hour */}
-                                      {showTheorySlots && Array.from({ length: theorySlotCount }).map((_, i) => (
-                                        <div key={`theory-${i}`} className="bg-white p-2 rounded-lg border border-indigo-100 shadow-xs flex flex-col gap-1.5">
-                                          <span className="text-[10px] font-bold text-gray-600">
-                                            {hasLabSlot ? `Theory Slot ${i + 1}` : `Slot ${i + 1}`}
-                                          </span>
-                                          <div className="flex gap-1.5">
-                                            <select
-                                              className="w-1/2 p-1.5 bg-gray-50 border border-gray-200 rounded text-xs font-medium outline-none focus:border-indigo-500 text-gray-800"
-                                              value={fixedTimings[div.name]?.[sub._id]?.[i]?.day || ''}
-                                              onChange={e => handleFixedTimingChange(div.name, sub._id, i, 'day', e.target.value)}
-                                            >
-                                              <option value="">Day</option>
-                                              <option value="N/A">N/A</option>
-                                              <option value="Monday">Mon</option>
-                                              <option value="Tuesday">Tue</option>
-                                              <option value="Wednesday">Wed</option>
-                                              <option value="Thursday">Thu</option>
-                                              <option value="Friday">Fri</option>
-                                              <option value="Saturday">Sat</option>
-                                            </select>
-                                            <select
-                                              className="w-1/2 p-1.5 bg-gray-50 border border-gray-200 rounded text-xs font-medium outline-none focus:border-indigo-500 text-gray-800"
-                                              value={fixedTimings[div.name]?.[sub._id]?.[i]?.time || ''}
-                                              onChange={e => handleFixedTimingChange(div.name, sub._id, i, 'time', e.target.value)}
-                                            >
-                                              <option value="">Time</option>
-                                              <option value="N/A">N/A</option>
-                                              {Array.from(new Set([
-                                                ...(startTime === '08:00'
-                                                  ? ["08:00", "09:00", "10:30", "11:30", "14:30", "15:30"]
-                                                  : ["09:00", "10:30", "11:30", "12:30", "14:30", "15:30"]),
-                                                ...(fixedTimings[div.name]?.[sub._id]?.[i]?.time ? [fixedTimings[div.name][sub._id][i].time] : [])
-                                              ])).sort().map(t => (
-                                                <option key={t} value={t}>{t}</option>
-                                              ))}
-                                            </select>
+                                    {isSpecialDynamic ? (
+                                      <>
+                                        {showTheorySlots && (
+                                          <div>
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                                              <label className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                <FiClock className="text-indigo-600" /> Theory Input • Manual Credit Scheduling ({numTheorySessions} Hour{numTheorySessions > 1 ? 's' : ''} • 1 hr each)
+                                              </label>
+                                              <span className="text-[10px] text-gray-500 font-medium">
+                                                • L:{sub.lectureHours || 0} T:{sub.tutorialHours || 0} P:{sub.practicalHours || 0} (Cr:{sub.credits || 0}) • Select independent Day & Time per hour
+                                              </span>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-start">
+                                              {Array.from({ length: numTheorySessions }).map((_, i) => renderTheorySlotCard(i))}
+                                            </div>
                                           </div>
-                                        </div>
-                                      ))}
-                                      {/* Each batch receives its own two-hour lab timing. */}
-                                      {showLabSlot && labBatchNames.map((batchName, batchIndex) => (
-                                        <div key={`lab-${batchName}`} className="bg-white p-2 rounded-lg border border-purple-200 shadow-xs flex flex-col gap-1.5">
-                                          <span className="text-[10px] font-bold text-purple-700 flex items-center gap-1">
-                                            {sub.subjectName} · {batchName === 'Full Class' ? 'Full Class' : batchName}
-                                            <span className="text-[9px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">2 hrs</span>
+                                        )}
+                                        {showLabSlot && (
+                                          <div className={showTheorySlots ? 'mt-3 pt-3 border-t border-purple-200/70' : ''}>
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                                              <label className="text-[11px] font-extrabold text-purple-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                <FiClock className="text-purple-600" /> Lab Input • Lab Scheduling ({labBatchNames.length * labSessionsPerBatch} Session{labBatchNames.length * labSessionsPerBatch > 1 ? 's' : ''} • 2 hrs each)
+                                              </label>
+                                              <span className="text-[10px] text-gray-500 font-medium">
+                                                • P:{sub.practicalHours || 0} • Select Day & Starting Time (2 Consecutive Hours)
+                                              </span>
+                                            </div>
+                                            <div className={`grid grid-cols-1 ${hasBatchDetails ? 'md:grid-cols-2 gap-3' : 'sm:grid-cols-2 lg:grid-cols-3 gap-2.5'} items-start`}>
+                                              {labBatchNames.map((batchName, batchIndex) =>
+                                                Array.from({ length: labSessionsPerBatch }).map((_, sessIdx) =>
+                                                  renderLabBatchCard(batchName, batchIndex, sessIdx)
+                                                )
+                                              )}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <>
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                                          <label className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
+                                            <FiClock className="text-indigo-600" /> {entryMode === 'static' ? `Day & Time Slots (${totalSlots} slot${totalSlots > 1 ? 's' : ''} • ${sub.credits || totalSlots} Credit${totalSlots > 1 ? 's' : ''})` : (isPairwiseSem56 ? 'Pairwise 3-Batch Lab Scheduling & Assistants' : 'Lab Configuration & Assistants')}
+                                          </label>
+                                          <span className="text-[10px] text-gray-500 font-medium">
+                                            {entryMode === 'static'
+                                              ? '• Fixed timings for Static Entry'
+                                              : (isPairwiseSem56
+                                                  ? `• ${pairwiseCombos.map(c => `Slot ${c.slotNum}: ${c.pairLabel}`).join(' • ')}`
+                                                  : '• Automatic Day & Time Scheduling Active (1 Theory Credit = 1 Hour Slot)')}
                                           </span>
-                                          {(() => {
-                                            const slotIndex = labSlotIndex + batchIndex;
-                                            const batchTiming = fixedTimings[div.name]?.[sub._id]?.[slotIndex] || {};
-                                            const labTimeOptions = getLabTimeOptions(startTime, batchTiming.day);
-                                            return (
-                                              <>
-                                                <div className="flex gap-1.5">
-                                                  <select
-                                                    className="w-1/2 p-1.5 bg-gray-50 border border-purple-200 rounded text-xs font-medium outline-none focus:border-purple-500 text-gray-800"
-                                                    value={batchTiming.day || ''}
-                                                    onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'day', e.target.value, batchName)}
-                                                  >
-                                                    <option value="">Day</option>
-                                                    <option value="Monday">Mon</option>
-                                                    <option value="Tuesday">Tue</option>
-                                                    <option value="Wednesday">Wed</option>
-                                                    <option value="Thursday">Thu</option>
-                                                    <option value="Friday">Fri</option>
-                                                    <option value="Saturday">Sat</option>
-                                                  </select>
-                                                  <select
-                                                    className="w-1/2 p-1.5 bg-gray-50 border border-purple-200 rounded text-xs font-medium outline-none focus:border-purple-500 text-gray-800"
-                                                    value={batchTiming.time || ''}
-                                                    onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'time', e.target.value, batchName)}
-                                                  >
-                                                    <option value="">Time (2-hr slot)</option>
-                                                    {Array.from(new Set([
-                                                      ...labTimeOptions,
-                                                      ...(batchTiming.time ? [batchTiming.time] : [])
-                                                    ])).sort().map(t => (
-                                                      <option key={t} value={t}>{t} – {addTwoHours(t)}</option>
-                                                    ))}
-                                                  </select>
-                                                </div>
-                                                {batchName !== 'Full Class' && (
-                                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
-                                                    {/* Lab Assistant 1 - auto = theory faculty (read-only) */}
-                                                    <label className="block text-[9px] font-semibold text-gray-500">
-                                                      Lab Assistant 1
-                                                      <span className="ml-1 text-[8px] bg-blue-50 text-blue-600 px-1 rounded border border-blue-200 font-semibold">Auto</span>
-                                                      {(() => {
-                                                        const theorySub2 = findCorrespondingTheorySubject(sub, subjects);
-                                                        const theoryId2 = theorySub2 ? facultyMapping[div.name]?.[theorySub2._id]?.theory : facultyMapping[div.name]?.[sub._id]?.theory;
-                                                        const theoryT2 = faculties.find(f => f._id === theoryId2);
-                                                        return (
-                                                          <div className="mt-0.5 w-full px-2 py-1 bg-blue-50 border border-blue-200 rounded text-[10px] font-semibold text-blue-900 min-h-[28px] flex items-center">
-                                                            {theoryT2 ? theoryT2.name : <span className="text-gray-400 italic font-normal">Theory not assigned</span>}
-                                                          </div>
-                                                        );
-                                                      })()}
-                                                    </label>
-                                                    {/* Lab Assistant 2 - ranked dropdown from allotment history */}
-                                                    <label className="block text-[9px] font-semibold text-gray-500">
-                                                      Lab Assistant 2
-                                                      <span className="ml-1 text-[8px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">Ranked</span>
-                                                      <Select
-                                                        options={getLabAssistant2Options(div.name, sub._id)}
-                                                        value={getLabAssistant2Options(div.name, sub._id).find(o => o.value === (batchTiming.labAssistants?.[1] || '')) || null}
-                                                        onChange={selected => {
-                                                          const assistants = [...(batchTiming.labAssistants || ['', ''])];
-                                                          assistants[1] = selected ? selected.value : '';
-                                                          handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
-                                                        }}
-                                                        placeholder="Asst 2 (Ranked)..."
-                                                        isSearchable
-                                                        isClearable
-                                                        className="text-[10px] mt-0.5"
-                                                        menuPortalTarget={document.body}
-                                                        styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }), control: base => ({ ...base, minHeight: 28, fontSize: 10 }) }}
-                                                      />
-                                                    </label>
-                                                    <label className="block text-[9px] font-semibold text-gray-500">
-                                                      Lab Room
-                                                      <select
-                                                        className="mt-0.5 w-full p-1.5 bg-gray-50 border border-purple-200 rounded text-[10px] font-medium outline-none focus:border-purple-500 text-gray-800"
-                                                        value={batchTiming.labRoom || ''}
-                                                        onChange={e => handleFixedTimingChange(div.name, sub._id, slotIndex, 'labRoom', e.target.value, batchName)}
-                                                      >
-                                                        <option value="">— select room —</option>
-                                                        {labs.map(lab => (
-                                                          <option key={lab._id} value={lab._id}>{lab.labName}</option>
-                                                        ))}
-                                                      </select>
-                                                    </label>
-                                                  </div>
-                                                )}
-                                              </>
-                                            );
-                                          })()}
                                         </div>
-                                      ))}
-                                    </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                                          {showTheorySlots && Array.from({ length: numTheorySessions }).map((_, i) => renderTheorySlotCard(i))}
+                                          {showLabSlot && (isPairwiseSem56
+                                            ? pairwiseCombos.map((pairInfo, batchIndex) => renderLabBatchCard(pairInfo.batch, batchIndex, 0, pairInfo))
+                                            : labBatchNames.map((batchName, batchIndex) => renderLabBatchCard(batchName, batchIndex, 0)))}
+                                        </div>
+                                      </>
+                                    )}
                                   </div>
                                 );
                               })()}

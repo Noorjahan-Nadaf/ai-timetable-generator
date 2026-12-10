@@ -355,12 +355,27 @@ async function getSubjectExperienceRanking(subjectId) {
     // Fallback: all eligible faculty for this subject's department
     const subDeptLower = (subject.department || '').toLowerCase();
     const subNameLower = (subject.subjectName || '').toLowerCase();
+    const subCodeLower = (subject.subjectCode || '').toLowerCase();
+    const isPhysEdOrYoga =
+      subNameLower.includes('physical education') ||
+      subNameLower.includes('yoga') ||
+      subCodeLower.includes('pyk') ||
+      subDeptLower.includes('physical education');
 
     let eligible = allTeachers;
-    if (subNameLower.includes('math') || subDeptLower.includes('math')) {
+    if (isPhysEdOrYoga) {
+      eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('physical education'));
+    } else if (subNameLower.includes('math') || subDeptLower.includes('math')) {
       eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('math'));
-    } else if (subNameLower.includes('phys') || subDeptLower.includes('phys')) {
-      eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('phys'));
+    } else if (
+      subNameLower.includes('physics') ||
+      (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) ||
+      (subDeptLower.includes('phys') && !subDeptLower.includes('physical'))
+    ) {
+      eligible = allTeachers.filter(t => {
+        const d = (t.department || '').toLowerCase();
+        return d.includes('phys') && !d.includes('physical');
+      });
     } else if (subNameLower.includes('chem') || subDeptLower.includes('chem')) {
       eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('chem'));
     } else if (subNameLower.includes('elect') || subDeptLower.includes('elect')) {
@@ -457,12 +472,27 @@ async function getAllSubjectsRankings(semester = null, program = null) {
       // Fallback
       const subDeptLower = (sub.department || '').toLowerCase();
       const subNameLower = (sub.subjectName || '').toLowerCase();
+      const subCodeLower = (sub.subjectCode || '').toLowerCase();
+      const isPhysEdOrYoga =
+        subNameLower.includes('physical education') ||
+        subNameLower.includes('yoga') ||
+        subCodeLower.includes('pyk') ||
+        subDeptLower.includes('physical education');
 
       let eligible = allTeachers;
-      if (subNameLower.includes('math') || subDeptLower.includes('math')) {
+      if (isPhysEdOrYoga) {
+        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('physical education'));
+      } else if (subNameLower.includes('math') || subDeptLower.includes('math')) {
         eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('math'));
-      } else if (subNameLower.includes('phys') || subDeptLower.includes('phys')) {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('phys'));
+      } else if (
+        subNameLower.includes('physics') ||
+        (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) ||
+        (subDeptLower.includes('phys') && !subDeptLower.includes('physical'))
+      ) {
+        eligible = allTeachers.filter(t => {
+          const d = (t.department || '').toLowerCase();
+          return d.includes('phys') && !d.includes('physical');
+        });
       } else if (subNameLower.includes('chem') || subDeptLower.includes('chem')) {
         eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('chem'));
       } else if (subNameLower.includes('elect') || subDeptLower.includes('elect')) {

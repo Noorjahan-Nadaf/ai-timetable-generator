@@ -1,23 +1,16 @@
 const mongoose = require('mongoose');
+require('dotenv').config();
+const Subject = require('../src/models/Subject');
 
-async function run() {
-  await mongoose.connect('mongodb://localhost:27017/ai-timetable-generator');
-  const subjects = await mongoose.connection.collection('subjects').find({
-    $or: [{ subjectName: /seminar/i }, { subjectName: /project/i }]
-  }).toArray();
-
-  console.log('Project / Seminar subjects found:');
-  subjects.forEach(s => {
-    console.log(`[${s.program || 'UG'}] Sem ${s.semester} | ${s.subjectCode} - ${s.subjectName} | Type: ${s.subjectType} | Cr: ${s.credits} | L-T-P: ${s.lectureHours}-${s.tutorialHours}-${s.practicalHours}`);
-  });
-
-  const pgSem2 = await mongoose.connection.collection('subjects').find({ program: 'PG', semester: 2 }).toArray();
-  console.log('\nCurrent PG Sem 2 subjects:');
-  pgSem2.forEach(s => {
-    console.log(`  - ${s.subjectCode} - ${s.subjectName} | Type: ${s.subjectType} | Cr: ${s.credits}`);
-  });
-
-  process.exit(0);
+async function check() {
+  await mongoose.connect(process.env.MONGODB_URI);
+  for (const sem of [1, 3, 5, 7]) {
+    const subs = await Subject.find({ semester: sem }).lean();
+    console.log(`=== SEMESTER ${sem} ===`);
+    subs.forEach(s => {
+      console.log(`${s.subjectCode} | ${s.subjectName} | type:${s.subjectType} | L:${s.lectureHours} T:${s.tutorialHours} P:${s.practicalHours} | batches:${s.numberOfBatches} | fullClass:${s.isFullClassLab}`);
+    });
+  }
+  await mongoose.disconnect();
 }
-
-run().catch(console.error);
+check();

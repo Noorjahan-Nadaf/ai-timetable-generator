@@ -73,10 +73,10 @@ exports.generateTimetable = async (req, res) => {
       ...programFilter
     });
     const batches = await Batch.find().populate('division');
-    
+
     // 6. Apply constraints
     const constraints = await Constraint.findOne({ semester, department: branch || 'CSE' });
-    
+
     let settings = await TimetableSetting.findOne();
     if (!settings) {
       settings = await TimetableSetting.create({});
@@ -165,14 +165,9 @@ exports.generateTimetable = async (req, res) => {
         generatedAt: Date.now(),
       });
 
-      // 11. Update Faculty Workload in DB
-      for (const [facultyId, workload] of Object.entries(workloadReport)) {
-        if (workload.summary.totalWeeklyHours > 0) {
-          await Teacher.findByIdAndUpdate(facultyId, {
-            $inc: { currentWorkload: workload.summary.totalWeeklyHours }
-          });
-        }
-      }
+      // 11. Recalculate Faculty Workloads in DB directly from saved timetables (prevents duplicate deductions)
+      const { syncAllTeacherWorkloads } = require('./teacherController');
+      await syncAllTeacherWorkloads();
 
       res.status(201).json({
         success: true,
@@ -190,6 +185,91 @@ exports.generateTimetable = async (req, res) => {
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
+};
+
+const isMathsSubject = (subject, semester, program = 'UG') => {
+  if (program === 'PG') return false;
+  const semNum = Number(semester);
+  if (![1, 2, 3, 4].includes(semNum)) return false;
+  const name = ((subject && (subject.subjectName || subject.name)) || '').toLowerCase();
+  const code = ((subject && subject.subjectCode) || '').toUpperCase();
+  const dept = ((subject && subject.department) || '').toLowerCase();
+  return (
+    name.includes('math') ||
+    name.includes('mats') ||
+    /^ma\d/i.test(code) ||
+    code.includes('UMAC') ||
+    code.includes('MAT') ||
+    dept.includes('math')
+  );
+};
+
+const isMinorProject1Subject = (subject, semester, prog = 'UG') => {
+  if (!subject || (prog || 'UG') === 'PG') return false;
+  const semNum = Number(semester || subject.semester);
+  const name = ((subject.subjectName || subject.name) || '').toLowerCase();
+  const code = (subject.subjectCode || '').toUpperCase();
+  return (
+    semNum === 5 &&
+    (code.includes('22UCSL505') || /minor\s*project\s*[–—-]?\s*i\b/.test(name) || name === 'minor project')
+  );
+};
+
+const isPhysicalEducationOrYogaSubject = (subject) => {
+  if (!subject) return false;
+  const name = ((subject.subjectName || subject.name) || '').toLowerCase();
+  const code = ((subject.subjectCode) || '').toLowerCase();
+  const dept = ((subject.department) || '').toLowerCase();
+  return (
+    name.includes('physical education') ||
+    name.includes('yoga') ||
+    code.includes('pyk') ||
+    dept.includes('physical education')
+  );
+};
+
+const isMathematicsChemistryOrPhysics = (subject, semester) => {
+  const semNum = Number(semester);
+  if (![1, 2, 3, 4].includes(semNum)) return false;
+  if (isPhysicalEducationOrYogaSubject(subject)) return false;
+  const name = ((subject && (subject.subjectName || subject.name)) || '').toLowerCase();
+  const code = ((subject && subject.subjectCode) || '').toUpperCase();
+  const dept = ((subject && subject.department) || '').toLowerCase();
+  return (
+    isMathsSubject(subject, semester, 'UG') ||
+    name.includes('chemistry') ||
+    code.includes('CHE') ||
+    dept.includes('chem') ||
+    name.includes('physics') ||
+    (/\bphys/.test(name) && !name.includes('physical')) ||
+    code.includes('PHY') ||
+    (dept.includes('phys') && !dept.includes('physical'))
+  );
+};
+
+const isOpenElectiveSubject = (subject) => {
+  if (!subject) return false;
+  const cat = ((subject.subjectCategory) || '').toLowerCase();
+  const code = ((subject.subjectCode) || '').toUpperCase();
+  const name = ((subject.subjectName || subject.name) || '').toLowerCase();
+  return cat === 'open elective' || code.includes('UCSO') || name.includes('open elective');
+};
+
+const isNaSlotVal = (val) => {
+  const s = String(val || '').trim().toUpperCase();
+  return s === 'N/A' || s === 'NA';
+};
+
+const SLOT_SEQUENCE = ['08:00', '09:00', '10:30', '11:30', '12:30', '14:30', '15:30'];
+
+const getOccupiedHourTimesForSlot = (slot) => {
+  if (!slot || !slot.time || isNaSlotVal(slot.time)) return [];
+  if (!slot.batch) return [slot.time];
+  const idx = SLOT_SEQUENCE.indexOf(slot.time);
+  if (idx !== -1 && idx + 1 < SLOT_SEQUENCE.length) {
+    return [SLOT_SEQUENCE[idx], SLOT_SEQUENCE[idx + 1]];
+  }
+  return [slot.time];
 };
 
 // @desc    Generate a new timetable using the Python ML Engine
@@ -217,55 +297,42 @@ exports.generateTimetableML = async (req, res) => {
     const isCurrentOdd = semesterVal % 2 !== 0;
     const Timetable = require('../models/Timetable');
     const activeTimetables = await Timetable.find();
-    
-    let allParityTimetables = activeTimetables.filter(t => {
-      const isOdd = t.semester % 2 !== 0;
-      return isOdd === isCurrentOdd;
+
+    const inMemoryList = Array.isArray(req.body.inMemoryTimetables) ? req.body.inMemoryTimetables : [];
+    const inMemorySemKeys = new Set();
+    const inMemoryParityTimetables = [];
+    inMemoryList.forEach(mem => {
+      const memSem = parseInt(mem.semester, 10) || 1;
+      const isMemOdd = memSem % 2 !== 0;
+      const memProg = mem.program || prog;
+      if (isMemOdd === isCurrentOdd && memSem !== semesterVal && mem.rawSchedules && typeof mem.rawSchedules === 'object') {
+        inMemorySemKeys.add(`${memProg}_${memSem}`);
+        inMemorySemKeys.add(`_${memSem}`);
+        const flatSchedule = [];
+        Object.values(mem.rawSchedules).forEach(schedArr => {
+          if (Array.isArray(schedArr)) {
+            schedArr.forEach(entry => flatSchedule.push(entry));
+          }
+        });
+        inMemoryParityTimetables.push({ semester: memSem, program: memProg, generatedSchedule: flatSchedule });
+      }
     });
 
-    if (Array.isArray(req.body.inMemoryTimetables)) {
-      req.body.inMemoryTimetables.forEach(mem => {
-        const memSem = parseInt(mem.semester) || 1;
-        const isMemOdd = memSem % 2 !== 0;
-        if (isMemOdd === isCurrentOdd && mem.rawSchedules && typeof mem.rawSchedules === 'object') {
-          const flatSchedule = [];
-          Object.values(mem.rawSchedules).forEach(schedArr => {
-            if (Array.isArray(schedArr)) {
-              schedArr.forEach(entry => flatSchedule.push(entry));
-            }
-          });
-          allParityTimetables.push({ semester: memSem, generatedSchedule: flatSchedule });
-        }
-      });
-    }
+    const savedParityTimetables = activeTimetables.filter(t => {
+      const isOdd = t.semester % 2 !== 0;
+      const tProg = t.program || 'UG';
+      return isOdd === isCurrentOdd && t.semester !== semesterVal && !inMemorySemKeys.has(`${tProg}_${t.semester}`);
+    });
 
-    const timeToMinutes = (time) => {
-      if (!time) return 0;
-      const [hrs, mins] = time.split(':').map(Number);
-      return hrs * 60 + mins;
-    };
+    const allParityTimetables = [...savedParityTimetables, ...inMemoryParityTimetables];
+
+    const { computeWorkloadsFromTimetables } = require('./teacherController');
+    const parityWorkloadsByTeacher = computeWorkloadsFromTimetables(allParityTimetables);
 
     const teachersJSON = teachers.map(t => {
       const tObj = t.toJSON();
-      
-      let dynamicWorkload = 0;
-      allParityTimetables.forEach(tt => {
-        if (tt.generatedSchedule && Array.isArray(tt.generatedSchedule)) {
-          tt.generatedSchedule.forEach(entry => {
-            const hasFaculty = Array.isArray(entry.faculty)
-              ? entry.faculty.some(f => f.toString() === tObj._id.toString())
-              : entry.faculty && entry.faculty.toString() === tObj._id.toString();
-              
-            if (hasFaculty) {
-              const duration = entry.endTime && entry.startTime
-                ? (timeToMinutes(entry.endTime) - timeToMinutes(entry.startTime)) / 60
-                : (entry.batch ? 2 : 1);
-              dynamicWorkload += duration;
-            }
-          });
-        }
-      });
-      
+      const semMap = parityWorkloadsByTeacher[tObj._id.toString()] || {};
+      const dynamicWorkload = Object.values(semMap).reduce((sum, h) => sum + (Number(h) || 0), 0);
       tObj.currentWorkload = dynamicWorkload;
       return tObj;
     });
@@ -284,9 +351,43 @@ exports.generateTimetableML = async (req, res) => {
       const sObj = s.toJSON ? s.toJSON() : { ...s };
       const subName = (sObj.subjectName || '').toLowerCase();
       const subCode = (sObj.subjectCode || '').toUpperCase();
-      if ((semesterVal === 1 || semesterVal === 2) && (subName.includes('mathematic') || subName.includes('math'))) {
-        sObj.isFullClassLab = true;
+
+      // Dynamic Entry semester-specific lab configuration rules
+      if (entryMode === 'dynamic') {
+        if (prog !== 'PG' && [1, 2, 3, 4].includes(semesterVal) && isMathsSubject(sObj, semesterVal, prog) && ((sObj.practicalHours || 0) > 0 || sObj.subjectType === 'lab')) {
+          sObj.isFullClassLab = true;
+        } else if (semesterVal === 1) {
+          if (subName.includes('chem') || subName.includes('c prog') || subName.includes('pop') || subCode.includes('CHES') || subCode.includes('POP')) {
+            sObj.numberOfBatches = 2;
+          }
+        } else if (semesterVal === 3) {
+          if (subName.includes('data struct') || subName.includes('digital system') || subName.includes('unix') ||
+            subCode.includes('300') || subCode.includes('301') || subCode.includes('321') || subCode.includes('303') || subCode.includes('304')) {
+            sObj.numberOfBatches = 3;
+          }
+        } else if (semesterVal === 5) {
+          if (subName.includes('digital image') || subName.includes('image processing') || subCode.includes('523')) {
+            // Digital Image Processing must be theory-only
+            sObj.practicalHours = 0;
+            sObj.numberOfBatches = 0;
+            sObj.subjectType = 'elective';
+          } else if (subName.includes('dbms') || subName.includes('database') || subName.includes('python') ||
+            subCode.includes('501') || subCode.includes('503') || subCode.includes('504')) {
+            if (!sObj.numberOfBatches || Number(sObj.numberOfBatches) <= 1) {
+              sObj.numberOfBatches = 2;
+            }
+          }
+        } else if (semesterVal === 7) {
+          if (subName.includes('cns') || subName.includes('network security') || subCode.includes('700') || subCode.includes('701')) {
+            sObj.numberOfBatches = 3;
+          }
+        }
+      } else {
+        if ((semesterVal === 1 || semesterVal === 2) && (subName.includes('mathematic') || subName.includes('math'))) {
+          sObj.isFullClassLab = true;
+        }
       }
+
       if (subCode.includes('UCSO') || subName.includes('open elective')) {
         sObj.subjectCategory = 'Open Elective';
         sObj.elective = true;
@@ -299,9 +400,174 @@ exports.generateTimetableML = async (req, res) => {
       return sObj;
     });
 
-    // Sanitize fixedTimings for UG Sem 5, Sem 6 & Sem 7 (PE subjects are automatically assigned by algorithm)
-    let processedFixedTimings = { ...(fixedTimings || {}) };
-    if (prog !== 'PG' && [5, 6, 7].includes(semesterVal)) {
+    // Sanitize fixedTimings
+    const validSubjectIdSet = new Set(formattedSubjects.map(s => s._id.toString()));
+    let processedFixedTimings = {};
+    Object.entries(fixedTimings || {}).forEach(([divName, subMap]) => {
+      if (!subMap || typeof subMap !== 'object') return;
+      processedFixedTimings[divName] = {};
+      Object.entries(subMap).forEach(([subId, slots]) => {
+        if (!validSubjectIdSet.has(subId.toString()) || !Array.isArray(slots)) return;
+        const cleanSlots = slots.filter(s => s && typeof s === 'object');
+        if (cleanSlots.length > 0) {
+          processedFixedTimings[divName][subId] = cleanSlots;
+        }
+      });
+    });
+
+    if (entryMode === 'dynamic') {
+      // In Dynamic Entry:
+      // - UG Semesters 1-4 Mathematics, Chemistry, and Physics preserve manual Day/Time dropdowns (including N/A)
+      // - Open Elective subjects preserve configured exact Day/Time slots (including N/A)
+      // - All other subjects: auto-assign Day and Time (clear manual day/time).
+      const dynamicTimings = {};
+      Object.entries(processedFixedTimings || {}).forEach(([divName, subMap]) => {
+        dynamicTimings[divName] = {};
+        Object.entries(subMap || {}).forEach(([subId, slots]) => {
+          if (Array.isArray(slots)) {
+            const subject = formattedSubjects.find(s => s._id.toString() === subId.toString());
+            const isManual =
+              isOpenElectiveSubject(subject) ||
+              (prog !== 'PG' && [1, 2, 3, 4].includes(semesterVal) && isMathematicsChemistryOrPhysics(subject, semesterVal));
+            if (isManual) {
+              // Preserve both valid manual slots and N/A exclusions (normalizing NA -> N/A)
+              dynamicTimings[divName][subId] = slots.map(slot => {
+                if (isNaSlotVal(slot.day) || isNaSlotVal(slot.time)) {
+                  return { ...slot, day: 'N/A', time: 'N/A' };
+                }
+                return { ...slot };
+              });
+            } else {
+              dynamicTimings[divName][subId] = slots.map(slot => ({
+                ...slot,
+                day: '',
+                time: ''
+              }));
+            }
+          }
+        });
+      });
+      processedFixedTimings = dynamicTimings;
+
+      // Server-side validation for manual slots (UG Sem 1-4 Maths/Chem/Phys + Open Elective across UG semesters)
+      const manualClashes = [];
+      const divSlotTracker = {};
+      const facSlotTracker = {};
+      const oeSlotIndexTracker = {};
+      const startTimeStr = timetableRules.college_start_time || '09:00';
+      const allowedWeekHours = startTimeStr === '08:00'
+        ? new Set(['08:00', '09:00', '10:30', '11:30', '14:30', '15:30'])
+        : new Set(['09:00', '10:30', '11:30', '12:30', '14:30', '15:30']);
+      const allowedSatHours = startTimeStr === '08:00'
+        ? new Set(['08:00', '09:00', '10:30', '11:30'])
+        : new Set(['09:00', '10:30', '11:30', '12:30']);
+
+      if (prog !== 'PG') {
+        Object.entries(processedFixedTimings || {}).forEach(([divName, subMap]) => {
+          Object.entries(subMap || {}).forEach(([subId, slots]) => {
+            if (!Array.isArray(slots)) return;
+            const subject = formattedSubjects.find(s => s._id.toString() === subId.toString());
+            const isMcPhys = [1, 2, 3, 4].includes(semesterVal) && isMathematicsChemistryOrPhysics(subject, semesterVal);
+            const isOE = isOpenElectiveSubject(subject);
+            if (!isMcPhys && !isOE) return;
+
+            const theoryFacId = facultyMapping?.[divName]?.[subId]?.theory;
+            slots.forEach((slot, sIdx) => {
+              if (!slot?.day || !slot?.time || isNaSlotVal(slot.day) || isNaSlotVal(slot.time)) return;
+
+              const hourTimes = getOccupiedHourTimesForSlot(slot);
+              const slotLabel = slot.batch ? `Lab (${slot.batch})` : (isOE ? `Open Elective Slot ${sIdx + 1}` : `Credit ${sIdx + 1}`);
+              const subDisplayName = subject?.subjectCode || subject?.subjectName || 'Subject';
+              const curIsBatch = Boolean(slot.batch && slot.batch !== 'Full Class');
+              const slotFacIds = Array.from(new Set(
+                [theoryFacId, ...(slot.batch ? (slot.labAssistants || []) : [])].filter(Boolean).map(f => f.toString())
+              ));
+
+              hourTimes.forEach(hourTime => {
+                const allowedSet = slot.day === 'Saturday' ? allowedSatHours : allowedWeekHours;
+                if (!allowedSet.has(hourTime)) {
+                  manualClashes.push(`Timing Error in ${divName}: ${subDisplayName} (${slotLabel}) on ${slot.day} at ${hourTime} is outside allowed semester timings (start ${startTimeStr})`);
+                }
+
+                const slotKey = `${slot.day}_${hourTime}`;
+                const divKey = `${divName}_${slotKey}`;
+                const existingDivEntries = divSlotTracker[divKey] || [];
+
+                if (isOE) {
+                  const oeSubKey = `${divName}_${subId}_${slotKey}`;
+                  if (oeSlotIndexTracker[oeSubKey] !== undefined && oeSlotIndexTracker[oeSubKey] !== sIdx) {
+                    manualClashes.push(`Duplicate Open Elective slot in ${divName}: ${subDisplayName} has multiple credits set to ${slot.day} at ${hourTime}`);
+                  }
+                  oeSlotIndexTracker[oeSubKey] = sIdx;
+                }
+
+                existingDivEntries.forEach(prev => {
+                  const bothParallelOE = isOE && prev.isOE && prev.sIdx === sIdx && prev.subId !== subId.toString();
+                  const bothDifferentBatches =
+                    prev.subId !== subId.toString() && curIsBatch && prev.isBatch && slot.batch !== prev.batch;
+                  if (!bothDifferentBatches && !bothParallelOE) {
+                    manualClashes.push(`Division Conflict in ${divName}: ${subDisplayName} (${slotLabel}) overlaps with ${prev.label} on ${slot.day} at ${hourTime}`);
+                  }
+                });
+                divSlotTracker[divKey] = [
+                  ...existingDivEntries,
+                  { subId: subId.toString(), batch: slot.batch || '', isBatch: curIsBatch, isOE, sIdx, label: `${subDisplayName} ${slotLabel}` }
+                ];
+
+                slotFacIds.forEach(facId => {
+                  const teacherObj = teachers.find(t => t._id.toString() === facId);
+                  const facKey = `${facId}_${slotKey}`;
+                  const prevHolder = facSlotTracker[facKey];
+                  const sameCombinedOE = prevHolder && isOE && prevHolder.isOE && prevHolder.subId === subId.toString();
+                  if (prevHolder && prevHolder.divName !== divName && !sameCombinedOE) {
+                    manualClashes.push(`Faculty Conflict: ${teacherObj?.name || 'Faculty'} is assigned on ${slot.day} at ${hourTime} in both ${prevHolder.divName} and ${divName}`);
+                  } else if (!prevHolder) {
+                    facSlotTracker[facKey] = { divName, subId: subId.toString(), isOE };
+                  }
+
+                  if (Array.isArray(allParityTimetables)) {
+                    for (const otherTt of allParityTimetables) {
+                      if (otherTt.semester === semesterVal) continue;
+                      if (Array.isArray(otherTt.generatedSchedule)) {
+                        for (const entry of otherTt.generatedSchedule) {
+                          const entryStart = entry.startTime || entry.time;
+                          if (entry.day !== slot.day || !entryStart) continue;
+                          const entryIsLab = entry.type === 'lab' || Boolean(entry.batch);
+                          const entryHours = getOccupiedHourTimesForSlot({
+                            day: entry.day,
+                            time: entryStart,
+                            batch: entryIsLab ? 'lab' : ''
+                          });
+                          if (!entryHours.includes(hourTime)) continue;
+                          const facList = Array.isArray(entry.faculty)
+                            ? entry.faculty
+                            : [entry.faculty || entry.teacher];
+                          const hasMatch = facList.some(f => {
+                            const fid = f && (f._id || f);
+                            return fid && fid.toString() === facId;
+                          });
+                          if (hasMatch) {
+                            manualClashes.push(`Faculty Conflict: ${teacherObj?.name || 'Faculty'} is already scheduled in Sem ${otherTt.semester} on ${slot.day} at ${hourTime}`);
+                            break;
+                          }
+                        }
+                      }
+                    }
+                  }
+                });
+              });
+            });
+          });
+        });
+      }
+
+      if (manualClashes.length > 0) {
+        return res.status(400).json({
+          success: false,
+          error: "Manual slot conflict detected: " + manualClashes.join("; ")
+        });
+      }
+    } else if (prog !== 'PG' && [5, 6, 7].includes(semesterVal)) {
       const peSubIds = new Set(
         formattedSubjects
           .filter(s => (s.subjectCode || '').toUpperCase().includes('UCSE') || (s.subjectName || '').toLowerCase().includes('program elective') || s.subjectType === 'elective' || s.elective)
@@ -326,12 +592,21 @@ exports.generateTimetableML = async (req, res) => {
 
     // Automatic Room Allocation avoiding clashes across semesters and divisions
     const { allocateRoomsForDivisions, normalizeRoomIdentifier } = require('../services/roomAllocationService');
+    const roomByIdMap = new Map(rooms.map(r => [r._id.toString(), r]));
     const occupiedRoomNorms = new Set();
     allParityTimetables.forEach(tt => {
       if (tt.generatedSchedule && Array.isArray(tt.generatedSchedule)) {
         tt.generatedSchedule.forEach(entry => {
+          // Only exclude division theory homerooms; elective rooms are shared spare classrooms tracked per-slot via inMemoryTimetables
+          if (entry.type === 'elective') return;
           if (entry.room) {
-            const rNum = typeof entry.room === 'object' ? (entry.room.roomNumber || entry.room.assignedRoom) : entry.room;
+            let rNum = null;
+            if (typeof entry.room === 'object' && (entry.room.roomNumber || entry.room.assignedRoom)) {
+              rNum = entry.room.roomNumber || entry.room.assignedRoom;
+            } else {
+              const roomDoc = roomByIdMap.get(entry.room.toString());
+              rNum = roomDoc ? roomDoc.roomNumber : null;
+            }
             if (rNum) occupiedRoomNorms.add(normalizeRoomIdentifier(rNum));
           }
         });
@@ -350,6 +625,226 @@ exports.generateTimetableML = async (req, res) => {
       });
     }
 
+    // Process faculty mapping for dynamic entry:
+    // Keep Theory Faculty, automatically assign Lab Assistant 1 from Theory Faculty,
+    // and select Lab Assistant 2 from Import Allotment Records
+    let processedFacultyMapping = JSON.parse(JSON.stringify(facultyMapping || {}));
+    if (entryMode === 'dynamic') {
+      try {
+        const { getAllSubjectsRankings } = require('../services/historicalExperienceService');
+        const historicalRankings = await getAllSubjectsRankings(semesterVal, prog);
+
+        const usedAssistantsPerSubject = {};
+        // Track pending hours per teacher in this generation request so auto-picked Assistant 2 respects batch-weighted workload limits
+        const pendingHours = {};
+        for (const div of allocatedDivisions) {
+          const dMap = processedFacultyMapping[div.name] || {};
+          for (const sub of formattedSubjects) {
+            const subId = sub._id.toString();
+            const isDynMinor1 = isMinorProject1Subject(sub, semesterVal, prog);
+            const divSubFt = Array.isArray(processedFixedTimings?.[div.name]?.[subId]) ? processedFixedTimings[div.name][subId] : [];
+            const hasManualMinorAssts = isDynMinor1 && divSubFt.some(sl => sl && Array.isArray(sl.labAssistants) && sl.labAssistants.some(Boolean));
+            const thId = dMap[subId]?.theory;
+            if (thId && !hasManualMinorAssts) {
+              const thHrs = (Number(sub.lectureHours) || 0) + (Number(sub.tutorialHours) || 0) ||
+                ((sub.subjectName || '').toLowerCase().includes('minor') ? 2 : ((Number(sub.practicalHours) || 0) === 0 ? (Number(sub.credits) || 3) : 0));
+              pendingHours[thId.toString()] = (pendingHours[thId.toString()] || 0) + thHrs;
+            }
+          }
+        }
+        const getRemaining = (tid) => {
+          const cap = adjustedMaxWorkloads[tid] !== undefined ? adjustedMaxWorkloads[tid] : 16;
+          return cap - (pendingHours[tid] || 0);
+        };
+
+        for (const div of allocatedDivisions) {
+          const divName = div.name;
+          if (!processedFacultyMapping[divName]) processedFacultyMapping[divName] = {};
+
+          for (const sub of formattedSubjects) {
+            const subId = sub._id.toString();
+            if (!usedAssistantsPerSubject[subId]) usedAssistantsPerSubject[subId] = new Set();
+            const isDynMinor1 = isMinorProject1Subject(sub, semesterVal, prog);
+            const isLab = sub.subjectType === 'lab' || (Number(sub.practicalHours) || 0) > 0 || isDynMinor1;
+            if (!isLab) continue;
+            const labBatchesCount = (sub.isFullClassLab || isDynMinor1) ? 1 : (Number(sub.numberOfBatches) || (prog === 'PG' ? 1 : 2));
+            const labHoursNeeded = 2 * labBatchesCount;
+
+            const existingEntry = processedFacultyMapping[divName][subId] || {};
+            // 1. Keep Theory Faculty
+            let theoryTeacherId = existingEntry.theory;
+            if (!theoryTeacherId) {
+              const baseCode = (sub.subjectCode || '').replace(/L|Lab/i, '').trim();
+              const baseName = (sub.subjectName || '').toLowerCase().replace(/lab/g, '').trim();
+              const theorySub = formattedSubjects.find(s =>
+                s._id.toString() !== subId &&
+                ((Number(s.practicalHours) || 0) === 0 || s.subjectType !== 'lab') &&
+                (((s.subjectCode || '').trim() === baseCode) || ((s.subjectName || '').toLowerCase().trim() === baseName))
+              );
+              if (theorySub && processedFacultyMapping[divName][theorySub._id.toString()]?.theory) {
+                theoryTeacherId = processedFacultyMapping[divName][theorySub._id.toString()].theory;
+              }
+            }
+
+            // 2. Automatically assign Lab Assistant 1 from Theory Faculty (or inspect manual batch-level Lab Assistant 1 selections)
+            const divSubFixed = Array.isArray(processedFixedTimings?.[divName]?.[subId])
+              ? processedFixedTimings[divName][subId]
+              : [];
+            const manualAsst1Ids = [];
+            divSubFixed.forEach(sl => {
+              const a1 = sl && Array.isArray(sl.labAssistants) && sl.labAssistants[0]
+                ? sl.labAssistants[0].toString()
+                : '';
+              if (a1) {
+                manualAsst1Ids.push(a1);
+                pendingHours[a1] = (pendingHours[a1] || 0) + 2;
+              }
+            });
+            const manualAsst1Set = new Set(manualAsst1Ids);
+            let labAsst1 = theoryTeacherId || (Array.isArray(existingEntry.lab) && existingEntry.lab[0] ? existingEntry.lab[0].toString() : null) || (manualAsst1Ids.length === 1 ? manualAsst1Ids[0] : null);
+            if (labAsst1 && !manualAsst1Set.has(labAsst1.toString())) {
+              pendingHours[labAsst1.toString()] = (pendingHours[labAsst1.toString()] || 0) + labHoursNeeded;
+            }
+            const excludedAsst1Set = new Set([
+              ...(labAsst1 ? [labAsst1.toString()] : []),
+              ...manualAsst1Set
+            ]);
+
+            // 3. Select Lab Assistant 2 from Import Allotment Records
+            let labAsst2 = Array.isArray(existingEntry.lab) && existingEntry.lab[1] ? existingEntry.lab[1].toString() : null;
+            if (!labAsst2 || excludedAsst1Set.has(labAsst2)) {
+              const subRankings = historicalRankings[subId]?.rankings || [];
+              const candidate = subRankings.find(r =>
+                !excludedAsst1Set.has(r.teacherId) &&
+                !usedAssistantsPerSubject[subId].has(r.teacherId) &&
+                teachersJSON.some(t => t._id.toString() === r.teacherId) &&
+                getRemaining(r.teacherId) >= labHoursNeeded
+              ) || subRankings.find(r =>
+                !excludedAsst1Set.has(r.teacherId) &&
+                teachersJSON.some(t => t._id.toString() === r.teacherId) &&
+                getRemaining(r.teacherId) >= labHoursNeeded
+              ) || subRankings.find(r =>
+                !excludedAsst1Set.has(r.teacherId) &&
+                teachersJSON.some(t => t._id.toString() === r.teacherId) &&
+                getRemaining(r.teacherId) >= 2
+              );
+
+              if (candidate) {
+                labAsst2 = candidate.teacherId;
+              } else {
+                // Fallback: pick any eligible same-department (if Maths) or highest remaining capacity faculty not labAsst1
+                const preferMathDept = isMathsSubject(sub, semesterVal, prog);
+                const eligiblePool = teachersJSON
+                  .filter(t => !excludedAsst1Set.has(t._id.toString()))
+                  .sort((a, b) => {
+                    if (preferMathDept) {
+                      const aM = (a.department || '').toLowerCase().includes('math') ? 1 : 0;
+                      const bM = (b.department || '').toLowerCase().includes('math') ? 1 : 0;
+                      if (aM !== bM) return bM - aM;
+                    }
+                    return getRemaining(b._id.toString()) - getRemaining(a._id.toString());
+                  });
+                const fallbackTeacher = eligiblePool.find(t =>
+                  !usedAssistantsPerSubject[subId].has(t._id.toString()) &&
+                  getRemaining(t._id.toString()) >= labHoursNeeded
+                ) || eligiblePool.find(t => getRemaining(t._id.toString()) >= 2) || eligiblePool[0];
+                if (fallbackTeacher) labAsst2 = fallbackTeacher._id.toString();
+              }
+            }
+
+            if (labAsst2) {
+              usedAssistantsPerSubject[subId].add(labAsst2);
+              pendingHours[labAsst2.toString()] = (pendingHours[labAsst2.toString()] || 0) + labHoursNeeded;
+            }
+
+            processedFacultyMapping[divName][subId] = {
+              theory: theoryTeacherId || existingEntry.theory || '',
+              lab: [labAsst1 || '', labAsst2 || '']
+            };
+          }
+        }
+      } catch (err) {
+        console.error('Error auto-allotting lab assistants for dynamic entry:', err);
+      }
+    }
+
+    const dbLabsFormatted = labs.map((l) => {
+      const suppList = Array.isArray(l.supportedSubjects) ? l.supportedSubjects : [];
+      const suppIds = [];
+      const suppCodes = [];
+      suppList.forEach(s => {
+        if (s && typeof s === 'object') {
+          if (s._id) suppIds.push(s._id.toString());
+          if (s.subjectCode) suppCodes.push(s.subjectCode);
+        } else if (s) {
+          suppIds.push(s.toString());
+        }
+      });
+      return {
+        _id: l._id.toString(),
+        id: l._id.toString(),
+        name: l.labName,
+        labName: l.labName,
+        labType: l.labType || '',
+        capacity: l.capacity || 30,
+        supportedSubjects: suppIds,
+        supportedSubjectCodes: suppCodes
+      };
+    });
+
+    const enrichedLabsConfig = (labsConfig && labsConfig.length > 0)
+      ? labsConfig.map(cfg => {
+        const cfgId = cfg._id ? cfg._id.toString() : (cfg.id ? cfg.id.toString() : '');
+        const cfgName = (cfg.labName || cfg.name || '').toLowerCase();
+        const matchedDbLab = dbLabsFormatted.find(dl =>
+          (cfgId && dl._id === cfgId) || (cfgName && dl.labName.toLowerCase() === cfgName)
+        );
+        if (!matchedDbLab) return cfg;
+        return {
+          ...matchedDbLab,
+          ...cfg,
+          labType: cfg.labType || matchedDbLab.labType || '',
+          supportedSubjects: (Array.isArray(cfg.supportedSubjects) && cfg.supportedSubjects.length > 0)
+            ? cfg.supportedSubjects
+            : matchedDbLab.supportedSubjects,
+          supportedSubjectCodes: (Array.isArray(cfg.supportedSubjectCodes) && cfg.supportedSubjectCodes.length > 0)
+            ? cfg.supportedSubjectCodes
+            : matchedDbLab.supportedSubjectCodes
+        };
+      })
+      : dbLabsFormatted;
+
+    let mergedInMemoryTimetables = inMemoryList;
+    if (entryMode !== 'static') {
+      const savedInMem = savedParityTimetables.map(tt => {
+        const divKey = `SAVED_SEM${tt.semester}_${tt.division ? tt.division.toString() : tt._id.toString()}`;
+        const entries = (tt.generatedSchedule || []).map(e => {
+          const roomRef = e.labRoom
+            ? { _id: e.labRoom.toString() }
+            : (e.room ? { _id: e.room.toString() } : null);
+          const labRoomRef = e.labRoom ? { _id: e.labRoom.toString() } : null;
+          const facs = Array.isArray(e.faculty)
+            ? e.faculty.map(f => ({ _id: (f && f._id ? f._id : f).toString() })).filter(f => f._id)
+            : (e.faculty ? [{ _id: (e.faculty._id ? e.faculty._id : e.faculty).toString() }] : []);
+          return {
+            day: e.day,
+            startTime: e.startTime,
+            endTime: e.endTime,
+            type: e.type,
+            room: roomRef,
+            labRoom: labRoomRef,
+            faculty: facs
+          };
+        });
+        return {
+          semester: tt.semester,
+          program: tt.program || 'UG',
+          rawSchedules: { [divKey]: entries }
+        };
+      });
+      mergedInMemoryTimetables = [...inMemoryList, ...savedInMem];
+    }
+
     // 2. Format the payload to send to Python
     const payload = {
       subjects: formattedSubjects,
@@ -359,29 +854,23 @@ exports.generateTimetableML = async (req, res) => {
       })),
       rooms: rooms.map(r => (r.toJSON ? r.toJSON() : r)),
       constraints: constraints || {},
-      facultyMapping: facultyMapping || {},
+      facultyMapping: processedFacultyMapping,
       divisions: allocatedDivisions,
       facultyMaxWorkloads: adjustedMaxWorkloads,
       fixedTimings: processedFixedTimings,
       entryMode: entryMode || 'dynamic',
-      labsConfig: (labsConfig && labsConfig.length > 0) ? labsConfig : labs.map((l, i) => ({
-        _id: l._id.toString(),
-        id: l._id.toString(),
-        name: l.labName,
-        labName: l.labName,
-        capacity: l.capacity
-      })),
+      labsConfig: enrichedLabsConfig,
       semester: semesterVal,
       branch: branch || 'CSE',
       timetableRules,
       startTime: timetableRules.college_start_time,
       program: prog,
-      inMemoryTimetables: req.body.inMemoryTimetables || []
+      inMemoryTimetables: mergedInMemoryTimetables
     };
 
     // 3. Make HTTP request to the Python FastAPI microservice with Auto-Repair loop
     console.log("Sending data to Python ML Engine...");
-    
+
     let mlData = null;
     let attempts = 0;
     const maxAttempts = 5;
@@ -396,12 +885,23 @@ exports.generateTimetableML = async (req, res) => {
 
       if (!pythonResponse.ok) {
         const errorText = await pythonResponse.text();
+        if (pythonResponse.status === 400 || pythonResponse.status === 422) {
+          let detail = errorText;
+          try {
+            const parsed = JSON.parse(errorText);
+            if (parsed && parsed.detail) detail = parsed.detail;
+          } catch (_) { }
+          return res.status(pythonResponse.status).json({
+            success: false,
+            error: detail
+          });
+        }
         throw new Error(`Python engine responded with status: ${pythonResponse.status} - ${errorText}`);
       }
 
       mlData = await pythonResponse.json();
       const conflictMsg = mlData.message || '';
-      
+
       if (conflictMsg.includes('Conflicts: 0')) {
         console.log(`Timetable generated cleanly with 0 conflicts on attempt ${attempts}`);
         break;
@@ -418,8 +918,8 @@ exports.generateTimetableML = async (req, res) => {
 
   } catch (error) {
     console.error("ML Engine Error:", error);
-    res.status(500).json({ 
-      success: false, 
+    res.status(500).json({
+      success: false,
       error: error.message.includes('fetch') ? 'Failed to connect to Python ML Engine. Is it running on port 8000?' : error.message,
       details: error.stack
     });
@@ -452,7 +952,7 @@ exports.saveTimetableML = async (req, res) => {
 
     const divisions = await Division.find(divFilter);
     const saved = [];
-    
+
     for (const [divName, schedule] of Object.entries(rawSchedules)) {
       if (!Array.isArray(schedule)) continue;
 
@@ -467,21 +967,21 @@ exports.saveTimetableML = async (req, res) => {
 
       let div = divisions.find(d => d.divisionName === divName);
       if (!div) {
-         div = await Division.create({
-           divisionName: divName,
-           semester,
-           department: branch || 'CSE',
-           strength: targetStrength,
-           program: prog,
-           assignedRoom: targetRoom
-         });
+        div = await Division.create({
+          divisionName: divName,
+          semester,
+          department: branch || 'CSE',
+          strength: targetStrength,
+          program: prog,
+          assignedRoom: targetRoom
+        });
       } else {
-         div.strength = targetStrength;
-         div.program = prog;
-         if (targetRoom) div.assignedRoom = targetRoom;
-         await div.save();
+        div.strength = targetStrength;
+        div.program = prog;
+        if (targetRoom) div.assignedRoom = targetRoom;
+        await div.save();
       }
-      
+
       const formattedSchedule = [];
       for (const entry of schedule) {
         let batchId = undefined;
@@ -492,8 +992,8 @@ exports.saveTimetableML = async (req, res) => {
             const normalizedBatch = entry.batch.batchName.toString().trim().replace(/^batch\s*/i, '').toUpperCase();
             let batch = await Batch.findOne({ batchName: normalizedBatch, division: div._id });
             if (!batch) {
-                const fallbackCount = Math.max(1, Math.ceil((div.strength || (prog === 'PG' ? 30 : 60)) / batchCount));
-                batch = await Batch.create({ batchName: normalizedBatch, division: div._id, studentCount: fallbackCount });
+              const fallbackCount = Math.max(1, Math.ceil((div.strength || (prog === 'PG' ? 30 : 60)) / batchCount));
+              batch = await Batch.create({ batchName: normalizedBatch, division: div._id, studentCount: fallbackCount });
             }
             batchId = batch._id;
           }
@@ -506,12 +1006,24 @@ exports.saveTimetableML = async (req, res) => {
           const candidateId = typeof labRoomValue === 'object' ? labRoomValue._id : labRoomValue;
           if (candidateId && mongoose.Types.ObjectId.isValid(candidateId) && await Lab.exists({ _id: candidateId })) {
             labRoomId = candidateId;
+          } else {
+            const labName = typeof labRoomValue === 'object' ? (labRoomValue.labName || labRoomValue.name) : labRoomValue;
+            if (labName) {
+              const labDoc = await Lab.findOne({ labName: new RegExp(`^${labName}$`, 'i') });
+              if (labDoc) labRoomId = labDoc._id;
+            }
           }
         }
         if (entry.room) {
           const rid = typeof entry.room === 'object' ? entry.room._id : entry.room;
-          if (rid && !labRoomId && mongoose.Types.ObjectId.isValid(rid)) {
+          if (rid && !labRoomId && mongoose.Types.ObjectId.isValid(rid) && await Room.exists({ _id: rid })) {
             roomId = rid;
+          } else if (!labRoomId) {
+            const rNum = typeof entry.room === 'object' ? (entry.room.roomNumber || entry.room.assignedRoom) : entry.room;
+            if (rNum) {
+              const roomDoc = await Room.findOne({ roomNumber: rNum });
+              if (roomDoc) roomId = roomDoc._id;
+            }
           }
         }
 
@@ -574,7 +1086,11 @@ exports.saveTimetableML = async (req, res) => {
       });
       saved.push(timetable);
     }
-    
+
+    // Synchronize Teacher workloads in MongoDB from saved timetables
+    const { syncAllTeacherWorkloads } = require('./teacherController');
+    await syncAllTeacherWorkloads();
+
     res.status(201).json({ success: true, count: saved.length, data: saved });
   } catch (error) {
     console.error("SAVE ML ERROR:", error);
@@ -626,6 +1142,8 @@ exports.createTimetable = async (req, res) => {
   try {
     req.body.createdBy = req.user.id;
     const timetable = await Timetable.create(req.body);
+    const { syncAllTeacherWorkloads } = require('./teacherController');
+    await syncAllTeacherWorkloads();
     res.status(201).json({ success: true, data: timetable });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -639,6 +1157,8 @@ exports.updateTimetable = async (req, res) => {
   try {
     const timetable = await Timetable.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
     if (!timetable) return res.status(404).json({ success: false, error: 'Timetable not found' });
+    const { syncAllTeacherWorkloads } = require('./teacherController');
+    await syncAllTeacherWorkloads();
     res.status(200).json({ success: true, data: timetable });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -653,7 +1173,64 @@ exports.deleteTimetable = async (req, res) => {
     const timetable = await Timetable.findById(req.params.id);
     if (!timetable) return res.status(404).json({ success: false, error: 'Timetable not found' });
     await timetable.deleteOne();
+    const { syncAllTeacherWorkloads } = require('./teacherController');
+    await syncAllTeacherWorkloads();
     res.status(200).json({ success: true, data: {} });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+// @desc    Get saved Dynamic/Static Entry semester inputs
+// @route   GET /api/timetables/inputs
+// @access  Private
+exports.getSemesterInputs = async (req, res) => {
+  try {
+    const SemesterInput = require('../models/SemesterInput');
+    const branch = req.query.branch || 'CSE';
+    const program = req.query.program || 'UG';
+    if (req.query.semester) {
+      const semester = parseInt(req.query.semester, 10);
+      const doc = await SemesterInput.findOne({ semester, branch, program });
+      return res.status(200).json({ success: true, data: doc || null });
+    }
+    const docs = await SemesterInput.find({ branch, program }).sort({ semester: 1 });
+    return res.status(200).json({ success: true, count: docs.length, data: docs });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+// @desc    Save Dynamic/Static Entry semester inputs to database
+// @route   POST /api/timetables/inputs
+// @access  Private (Admin)
+exports.saveSemesterInputs = async (req, res) => {
+  try {
+    const SemesterInput = require('../models/SemesterInput');
+    const semester = parseInt(req.body.semester, 10);
+    if (isNaN(semester)) {
+      return res.status(400).json({ success: false, error: 'Valid semester is required' });
+    }
+    const branch = req.body.branch || 'CSE';
+    const program = req.body.program || 'UG';
+    const updatePayload = {
+      semester,
+      branch,
+      program,
+      entryMode: req.body.entryMode === 'static' ? 'static' : 'dynamic',
+      startTime: req.body.startTime || ([1, 2, 5].includes(semester) ? '08:00' : '09:00'),
+      semBatchCount: Number(req.body.semBatchCount) || 1,
+      divisions: Array.isArray(req.body.divisions) ? req.body.divisions : [],
+      facultyMapping: req.body.facultyMapping && typeof req.body.facultyMapping === 'object' ? req.body.facultyMapping : {},
+      fixedTimings: req.body.fixedTimings && typeof req.body.fixedTimings === 'object' ? req.body.fixedTimings : {},
+      updatedBy: req.user?.id
+    };
+    const doc = await SemesterInput.findOneAndUpdate(
+      { semester, branch, program },
+      { $set: updatePayload },
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
+    return res.status(200).json({ success: true, data: doc });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }

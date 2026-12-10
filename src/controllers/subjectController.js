@@ -7,7 +7,13 @@ exports.getSubjects = async (req, res) => {
   try {
     const { semester, branch, program } = req.query;
     const filter = {};
-    if (semester && semester !== 'All') filter.semester = Number(semester);
+    if (semester !== undefined && semester !== '' && semester !== 'All') {
+      const semNum = Number(semester);
+      if (!Number.isInteger(semNum) || semNum < 1 || semNum > 8) {
+        return res.status(400).json({ success: false, error: 'Invalid semester filter' });
+      }
+      filter.semester = semNum;
+    }
     if (branch && branch !== 'All') filter.branch = branch;
     const prog = program || 'UG';
     if (prog === 'UG') {
@@ -49,6 +55,16 @@ exports.createSubject = async (req, res) => {
   try {
     const data = { ...req.body };
     if (!data.program) data.program = 'UG';
+    const semNum = Number(data.semester);
+    const maxSem = data.program === 'PG' ? 4 : 8;
+    if (!Number.isInteger(semNum) || semNum < 1 || semNum > maxSem) {
+      return res.status(400).json({
+        success: false,
+        error: `Semester must be an integer between 1 and ${maxSem} for ${data.program}`
+      });
+    }
+    data.semester = semNum;
+
     if (data.subjectCategory) {
       data.elective = data.subjectCategory !== 'Compulsory Subject';
     } else if (data.elective !== undefined) {
@@ -60,6 +76,12 @@ exports.createSubject = async (req, res) => {
     const subject = await Subject.create(data);
     res.status(201).json({ success: true, data: subject });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        error: `A subject with code "${req.body?.subjectCode}" already exists for ${req.body?.program || 'UG'}`
+      });
+    }
     res.status(500).json({ success: false, error: error.message });
   }
 };
@@ -69,7 +91,25 @@ exports.createSubject = async (req, res) => {
 // @access  Private (Admin)
 exports.updateSubject = async (req, res) => {
   try {
+    const existingSubject = await Subject.findById(req.params.id);
+    if (!existingSubject) {
+      return res.status(404).json({ success: false, error: 'Subject not found' });
+    }
+
     const data = { ...req.body };
+    const effectiveProgram = data.program || existingSubject.program || 'UG';
+    if (data.semester !== undefined) {
+      const semNum = Number(data.semester);
+      const maxSem = effectiveProgram === 'PG' ? 4 : 8;
+      if (!Number.isInteger(semNum) || semNum < 1 || semNum > maxSem) {
+        return res.status(400).json({
+          success: false,
+          error: `Semester must be an integer between 1 and ${maxSem} for ${effectiveProgram}`
+        });
+      }
+      data.semester = semNum;
+    }
+
     if (data.subjectCategory !== undefined) {
       data.elective = data.subjectCategory !== 'Compulsory Subject';
     } else if (data.elective !== undefined) {
@@ -79,11 +119,14 @@ exports.updateSubject = async (req, res) => {
       new: true,
       runValidators: true,
     });
-    if (!subject) {
-      return res.status(404).json({ success: false, error: 'Subject not found' });
-    }
     res.status(200).json({ success: true, data: subject });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        error: `A subject with code "${req.body?.subjectCode}" already exists`
+      });
+    }
     res.status(500).json({ success: false, error: error.message });
   }
 };

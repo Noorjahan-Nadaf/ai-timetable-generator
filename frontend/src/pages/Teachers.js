@@ -60,7 +60,7 @@ const getFacultyWorkloadInfo = (teacher) => {
   };
 };
 
-const PREFERRED_DEPT_ORDER = ['CSE', 'Chemistry', 'Electrical / EEE', 'Mathematics', 'Physics', 'Others'];
+const PREFERRED_DEPT_ORDER = ['CSE', 'Chemistry', 'Electrical / EEE', 'Mathematics', 'Physics', 'Physical Education', 'Others'];
 
 const Teachers = () => {
   const [teachers, setTeachers] = useState([]);
@@ -391,6 +391,7 @@ const Teachers = () => {
                     <option value="Electrical / EEE">Electrical / EEE</option>
                     <option value="Mathematics">Mathematics</option>
                     <option value="Physics">Physics</option>
+                    <option value="Physical Education">Physical Education</option>
                     <option value="Others">Others</option>
                   </select>
                 </div>

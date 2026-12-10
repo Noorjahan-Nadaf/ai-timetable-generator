@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../services/api';
 import toast from 'react-hot-toast';
 import { FiPlus, FiEdit2, FiTrash2, FiSearch, FiBookOpen, FiX, FiCheck } from 'react-icons/fi';
@@ -31,6 +31,7 @@ const Subjects = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingSubject, setEditingSubject] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const fetchSeqRef = useRef(0);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -51,22 +52,31 @@ const Subjects = () => {
     program: 'UG'
   });
 
-  const fetchSubjects = useCallback(async (prog = activeProgram) => {
+  const fetchSubjects = useCallback(async (prog = activeProgram, semFilter = selectedSemFilter) => {
+    const reqId = ++fetchSeqRef.current;
     setLoading(true);
     try {
-      const res = await api.get('/subjects', { params: { program: prog } });
+      const params = { program: prog };
+      if (semFilter && semFilter !== 'All') {
+        params.semester = Number(semFilter);
+      }
+      const res = await api.get('/subjects', { params });
+      if (reqId !== fetchSeqRef.current) return;
       setSubjects(res.data.data || []);
     } catch (err) {
+      if (reqId !== fetchSeqRef.current) return;
       console.error('Error fetching subjects', err);
       toast.error('Failed to load subjects from server');
     } finally {
-      setLoading(false);
+      if (reqId === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeProgram]);
+  }, [activeProgram, selectedSemFilter]);
 
   useEffect(() => {
-    fetchSubjects(activeProgram);
-  }, [activeProgram, fetchSubjects]);
+    fetchSubjects(activeProgram, selectedSemFilter);
+  }, [activeProgram, selectedSemFilter, fetchSubjects]);
 
   const handleProgramChange = (prog) => {
     if (prog === activeProgram) return;
@@ -82,10 +92,11 @@ const Subjects = () => {
 
   const handleAddClick = () => {
     setEditingSubject(null);
+    const selectedSemester = selectedSemFilter !== 'All' ? Number(selectedSemFilter) : 1;
     setFormData({
       subjectName: '',
       subjectCode: '',
-      semester: activeProgram === 'PG' ? (selectedSemFilter !== 'All' ? Number(selectedSemFilter) : 1) : 1,
+      semester: selectedSemester,
       department: 'CSE',
       branch: 'CSE',
       subjectType: 'theory',
@@ -238,17 +249,24 @@ const Subjects = () => {
       if (editingSubject) {
         const res = await api.put(`/subjects/${editingSubject._id}`, payload);
         const updated = res.data.data;
-        setSubjects(prev => prev.map(s => s._id === editingSubject._id ? updated : s));
+        if (selectedSemFilter === 'All' || Number(updated.semester) === Number(selectedSemFilter)) {
+          setSubjects(prev => prev.map(s => s._id === editingSubject._id ? updated : s));
+        } else {
+          setSubjects(prev => prev.filter(s => s._id !== editingSubject._id));
+        }
         toast.success('Subject updated successfully!');
       } else {
         const res = await api.post('/subjects', payload);
         const created = res.data.data;
-        setSubjects(prev => [...prev, created]);
+        if (selectedSemFilter === 'All' || Number(created.semester) === Number(selectedSemFilter)) {
+          setSubjects(prev => [...prev, created]);
+        }
         toast.success('Subject added successfully!');
       }
 
       setIsModalOpen(false);
       setEditingSubject(null);
+      await fetchSubjects(activeProgram, selectedSemFilter);
     } catch (err) {
       console.error('Save error:', err);
       const msg = err.response?.data?.errors?.[0]?.msg || err.response?.data?.error || 'Failed to save subject';
@@ -264,7 +282,7 @@ const Subjects = () => {
     const matchesSearch = (s.subjectName || '').toLowerCase().includes(term) ||
                           (s.subjectCode || '').toLowerCase().includes(term) ||
                           (s.department || '').toLowerCase().includes(term);
-    const matchesSem = selectedSemFilter === 'All' || s.semester === Number(selectedSemFilter);
+    const matchesSem = selectedSemFilter === 'All' || Number(s.semester) === Number(selectedSemFilter);
     const matchesDept = selectedDeptFilter === 'All' || s.department === selectedDeptFilter;
     return matchesSearch && matchesSem && matchesDept;
   });
