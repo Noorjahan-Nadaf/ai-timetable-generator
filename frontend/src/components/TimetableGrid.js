@@ -1,10 +1,42 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
+import { FiMove, FiAlertCircle, FiX } from 'react-icons/fi';
+import {
+  tryMoveFlatScheduleSlot,
+  extractBatchKey,
+  extractBatchLabel,
+  extractSubjectKey,
+  isValidSlotForDay,
+  isLabSession,
+} from '../utils/timetableDragUtils';
 
-const TimetableGrid = ({ schedule, timetable }) => {
+const TimetableGrid = ({
+  schedule,
+  timetable,
+  isEditing = false,
+  onScheduleChange,
+  otherTimetables = [],
+  keep1230Column = false,
+}) => {
   const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const has1230Slot = (schedule || []).some(s => s.startTime === '12:30');
+  const has1230Slot = (schedule || []).some(s => s.startTime === '12:30') || (isEditing && keep1230Column);
   const has0800Slot = (schedule || []).some(s => s.startTime === '08:00');
   const is8amStart = timetable?.settings?.college_start_time === '08:00' || has0800Slot;
+
+  const [dragSource, setDragSource] = useState(null);
+  const [hoverTarget, setHoverTarget] = useState(null);
+  const [hoverValidation, setHoverValidation] = useState(null);
+  const [dragError, setDragError] = useState(null);
+  const [moveFeedback, setMoveFeedback] = useState(null);
+
+  useEffect(() => {
+    if (!isEditing) {
+      setDragSource(null);
+      setHoverTarget(null);
+      setHoverValidation(null);
+      setDragError(null);
+      setMoveFeedback(null);
+    }
+  }, [isEditing]);
 
   const gridSlots = [
     ...(is8amStart ? [{ start: '08:00', end: '09:00', type: 'class' }] : []),
@@ -87,9 +119,166 @@ const TimetableGrid = ({ schedule, timetable }) => {
     (String(rawRoom).startsWith('Room') || String(rawRoom).startsWith('PG') || String(rawRoom).startsWith('R') ? String(rawRoom) : `Room ${rawRoom}`)
   ) : null;
 
+  const divisionName = timetable?.division?.divisionName || timetable?.roomAllocations?.divisionName || '';
+
+  const evaluateDrop = (sourceObj, targetDay, targetStartTime) => {
+    return tryMoveFlatScheduleSlot({
+      schedule: schedule || [],
+      source: sourceObj,
+      target: { day: targetDay, startTime: targetStartTime },
+      semester: timetable?.semester,
+      is8amStart,
+      has1230Slot,
+      currentTimetableId: timetable?._id,
+      currentDivisionName: divisionName,
+      otherTimetables,
+    });
+  };
+
+  const executeMove = (sourceObj, targetDay, targetStartTime) => {
+    if (!isEditing || !sourceObj) return;
+    if (sourceObj.day === targetDay && sourceObj.startTime === targetStartTime && !sourceObj.batchKey && !sourceObj.batchName) {
+      setDragSource(null);
+      setHoverTarget(null);
+      setHoverValidation(null);
+      return;
+    }
+
+    const res = evaluateDrop(sourceObj, targetDay, targetStartTime);
+    setDragSource(null);
+    setHoverTarget(null);
+    setHoverValidation(null);
+
+    if (!res.valid) {
+      setDragError(res.reason || 'Cannot move class to this slot due to a conflict.');
+      return;
+    }
+
+    setDragError(null);
+    setMoveFeedback(res.swapped ? `Swapped slots with ${targetDay} ${formatTime(targetStartTime)}` : `Moved class to ${targetDay} ${formatTime(targetStartTime)}`);
+    if (onScheduleChange) {
+      onScheduleChange(res.schedule);
+    }
+  };
+
+  const handleSlotDragStart = (e, day, startTime, isLab) => {
+    if (!isEditing) return;
+    const payload = { day, startTime, isLab };
+    setDragSource(payload);
+    setDragError(null);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', JSON.stringify(payload));
+    }
+  };
+
+  const handleBatchDragStart = (e, day, startTime, session) => {
+    if (!isEditing) return;
+    e.stopPropagation();
+    const payload = {
+      day,
+      startTime,
+      isLab: true,
+      batchKey: extractBatchKey(session),
+      batchName: extractBatchLabel(session),
+      subjectKey: extractSubjectKey(session),
+    };
+    setDragSource(payload);
+    setDragError(null);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', JSON.stringify(payload));
+    }
+  };
+
+  const handleCellDragOver = (e, day, startTime) => {
+    if (!isEditing || !dragSource) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    if (!hoverTarget || hoverTarget.day !== day || hoverTarget.startTime !== startTime) {
+      setHoverTarget({ day, startTime });
+      setHoverValidation(evaluateDrop(dragSource, day, startTime));
+    }
+  };
+
+  const handleCellDrop = (e, day, startTime) => {
+    if (!isEditing) return;
+    e.preventDefault();
+    let src = dragSource;
+    if (!src && e.dataTransfer) {
+      try {
+        src = JSON.parse(e.dataTransfer.getData('text/plain'));
+      } catch (_) {
+        src = null;
+      }
+    }
+    if (!src) return;
+    executeMove(src, day, startTime);
+  };
+
+  const handleCellDragEnd = () => {
+    setDragSource(null);
+    setHoverTarget(null);
+    setHoverValidation(null);
+  };
+
+  const handleCellClickInEdit = (day, startTime, sessionsInCell, isLab) => {
+    if (!isEditing) return;
+    if (dragSource) {
+      if (dragSource.day === day && dragSource.startTime === startTime) {
+        setDragSource(null);
+        setHoverTarget(null);
+        setHoverValidation(null);
+        return;
+      }
+      executeMove(dragSource, day, startTime);
+      return;
+    }
+    if (sessionsInCell && sessionsInCell.length > 0) {
+      setDragSource({ day, startTime, isLab });
+      setDragError(null);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-4 pdf-single-page print:gap-2">
       <div className="pdf-grid-section flex flex-col gap-4 print:gap-2">
+      {isEditing && (
+        <div className="print:hidden space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-50 border border-amber-300 text-amber-950 px-3.5 py-2.5 rounded-xl text-xs shadow-2xs">
+            <div className="flex items-center gap-2 font-semibold">
+              <FiMove className="text-amber-700 shrink-0" />
+              <span>
+                <strong>Edit Mode:</strong> Drag and drop any class or lab block (or drag individual batch cards inside a multi-batch lab) onto an empty or swappable slot. You can also click a class, then click a destination slot.
+              </span>
+            </div>
+            {dragSource ? (
+              <button
+                type="button"
+                onClick={() => { setDragSource(null); setHoverTarget(null); setHoverValidation(null); }}
+                className="px-2 py-0.5 bg-amber-200 hover:bg-amber-300 text-amber-900 rounded font-bold text-[11px]"
+              >
+                Clear Selection
+              </button>
+            ) : moveFeedback ? (
+              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                {moveFeedback}
+              </span>
+            ) : null}
+          </div>
+          {dragError && (
+            <div className="flex items-center justify-between gap-2 bg-red-50 border border-red-300 text-red-800 px-3.5 py-2 rounded-xl text-xs font-semibold">
+              <div className="flex items-center gap-2">
+                <FiAlertCircle className="text-red-600 shrink-0" />
+                <span>{dragError}</span>
+              </div>
+              <button type="button" onClick={() => setDragError(null)} className="text-red-600 hover:text-red-800 p-0.5">
+                <FiX />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {timetable && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-50/90 via-purple-50/50 to-white p-3.5 rounded-xl border border-indigo-100 shadow-2xs">
           {/* Left Corner Division, Student Count & Room */}
@@ -190,23 +379,61 @@ const TimetableGrid = ({ schedule, timetable }) => {
                   }
 
                   const sessions = getSessions(day, slot.start);
+                  const isHovered = isEditing && hoverTarget?.day === day && hoverTarget?.startTime === slot.start;
+                  const isSelectedSource = isEditing && dragSource?.day === day && dragSource?.startTime === slot.start && !dragSource?.batchKey && !dragSource?.batchName;
+                  const canDragHere = isEditing && dragSource;
+                  const slotCheckEmpty = canDragHere && !isHovered
+                    ? isValidSlotForDay({
+                        day,
+                        startTime: slot.start,
+                        isLab: Boolean(dragSource.isLab),
+                        is8amStart,
+                        has1230Slot,
+                      }).valid
+                    : false;
+
                   if (sessions.length > 0) {
                     const span = getSlotSpan(sessions[0]);
                     skipSlots[day] = span - 1;
                     
                     const isLabGroup = sessions.length > 1 || sessions.some(session =>
-                      session.type === 'lab' ||
-                      (session.batch && session.batch.batchName) ||
+                      isLabSession(session) ||
                       session.subject?.subjectType === 'lab' ||
                       (session.subject?.practicalHours || 0) > 0
                     );
+
+                    let cellEditClass = 'hover:bg-blue-50';
+                    if (isEditing) {
+                      if (isSelectedSource) {
+                        cellEditClass = 'opacity-65 ring-2 ring-inset ring-indigo-500 bg-indigo-50/70 cursor-grabbing';
+                      } else if (isHovered && hoverValidation) {
+                        cellEditClass = hoverValidation.valid
+                          ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/80 cursor-copy'
+                          : 'ring-2 ring-inset ring-red-500 bg-red-50/80 cursor-not-allowed';
+                      } else {
+                        cellEditClass = 'cursor-grab hover:bg-indigo-50/50 hover:ring-1 hover:ring-inset hover:ring-indigo-300';
+                      }
+                    }
                     
                     return (
                       <td 
                         key={slotIndex} 
                         colSpan={span} 
-                        className="border border-gray-400 p-2 text-center align-middle hover:bg-blue-50 transition-colors"
+                        draggable={isEditing}
+                        onDragStart={(e) => handleSlotDragStart(e, day, slot.start, isLabGroup)}
+                        onDragOver={(e) => handleCellDragOver(e, day, slot.start)}
+                        onDrop={(e) => handleCellDrop(e, day, slot.start)}
+                        onDragEnd={handleCellDragEnd}
+                        onClick={() => handleCellClickInEdit(day, slot.start, sessions, isLabGroup)}
+                        className={`border border-gray-400 p-2 text-center align-middle transition-all relative ${cellEditClass}`}
                       >
+                        {isEditing && (
+                          <div className="flex justify-end mb-0.5 print:hidden">
+                            <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-indigo-500 bg-indigo-50/80 px-1 py-0.2 rounded">
+                              <FiMove className="w-2.5 h-2.5" />
+                            </span>
+                          </div>
+                        )}
                         <div className="flex flex-col items-center justify-center gap-1.5 text-xs p-1">
                           {isLabGroup ? (
                             <div className="flex flex-col gap-1.5 w-full">
@@ -217,9 +444,19 @@ const TimetableGrid = ({ schedule, timetable }) => {
                                 const facList = Array.isArray(s.faculty)
                                   ? s.faculty.map(f => f?.name || f?.toString()).join(', ')
                                   : (s.faculty?.name || 'Faculty TBD');
+                                const multiBatch = sessions.length > 1;
+                                const isThisBatchDragged = isEditing && dragSource?.day === day && dragSource?.startTime === slot.start && dragSource?.batchName && dragSource.batchName === bName;
 
                                 return (
-                                  <div key={sIdx} className="bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs">
+                                  <div
+                                    key={sIdx}
+                                    draggable={isEditing && multiBatch}
+                                    onDragStart={isEditing && multiBatch ? (e) => handleBatchDragStart(e, day, slot.start, s) : undefined}
+                                    onDragEnd={isEditing && multiBatch ? handleCellDragEnd : undefined}
+                                    className={`bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs transition-all ${
+                                      isEditing && multiBatch ? 'cursor-grab hover:border-indigo-400 hover:shadow-sm' : ''
+                                    } ${isThisBatchDragged ? 'opacity-50 ring-2 ring-indigo-500' : ''}`}
+                                  >
                                     <div className="font-extrabold text-indigo-900 flex items-center gap-1">
                                       <span>{s.subject?.subjectName || code}</span>
                                       {s.subject?.subjectCode && <span className="font-mono text-[10px]">{s.subject.subjectCode}</span>}
@@ -265,8 +502,33 @@ const TimetableGrid = ({ schedule, timetable }) => {
                     );
                   }
 
+                  let emptyEditClass = '';
+                  if (isEditing) {
+                    if (isHovered && hoverValidation) {
+                      emptyEditClass = hoverValidation.valid
+                        ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/70'
+                        : 'ring-2 ring-inset ring-red-400 bg-red-50/70 cursor-not-allowed';
+                    } else if (slotCheckEmpty) {
+                      emptyEditClass = 'bg-indigo-50/20 border-dashed hover:bg-indigo-50/60 cursor-pointer';
+                    } else {
+                      emptyEditClass = 'hover:bg-gray-50';
+                    }
+                  }
+
                   return (
-                    <td key={slotIndex} className="border border-gray-400 p-2"></td>
+                    <td
+                      key={slotIndex}
+                      onDragOver={(e) => handleCellDragOver(e, day, slot.start)}
+                      onDrop={(e) => handleCellDrop(e, day, slot.start)}
+                      onClick={() => handleCellClickInEdit(day, slot.start, [], false)}
+                      className={`border border-gray-400 p-2 transition-all ${emptyEditClass}`}
+                    >
+                      {isEditing && canDragHere && slotCheckEmpty && (
+                        <div className="text-[10px] font-semibold text-indigo-400 text-center select-none pointer-events-none">
+                          Drop here
+                        </div>
+                      )}
+                    </td>
                   );
                 })}
               </tr>

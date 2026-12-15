@@ -1,7 +1,7 @@
 /**
  * Timetable Generation Service
  * Implements CSP logic with Backtracking and Conflict Detection
- */
+*/
 
 class TimetableService {
   constructor(data) {

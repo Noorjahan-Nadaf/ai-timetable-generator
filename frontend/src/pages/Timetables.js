@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import TimetableGrid from '../components/TimetableGrid';
 import { useAuth } from '../context/AuthContext';
-import { FiFilter, FiDownload, FiRefreshCw, FiAlertTriangle, FiTrash2 } from 'react-icons/fi';
+import { FiFilter, FiDownload, FiRefreshCw, FiAlertTriangle, FiTrash2, FiEdit3, FiCheck, FiX } from 'react-icons/fi';
 
 const Timetables = () => {
   const { user } = useAuth();
@@ -10,6 +10,13 @@ const Timetables = () => {
   const [timetables, setTimetables] = useState([]);
   const [selectedTimetable, setSelectedTimetable] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftSchedule, setDraftSchedule] = useState(null);
+  const [keep1230Column, setKeep1230Column] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState(null);
+  const [editSuccess, setEditSuccess] = useState(null);
+  const [comparisonTimetables, setComparisonTimetables] = useState([]);
 
 
 
@@ -26,6 +33,10 @@ const Timetables = () => {
   const fetchTimetableDetails = useCallback(async (id) => {
     if (!id) return;
     setLoading(true);
+    setIsEditing(false);
+    setDraftSchedule(null);
+    setEditError(null);
+    setEditSuccess(null);
     try {
       const res = await api.get(`/timetables/${id}`);
       setSelectedTimetable(res.data.data);
@@ -79,6 +90,58 @@ const Timetables = () => {
     }
   };
 
+  const handleStartEdit = async () => {
+    if (!selectedTimetable || !isAdmin) return;
+    const currentSched = Array.isArray(selectedTimetable.generatedSchedule)
+      ? selectedTimetable.generatedSchedule.map((item) => ({ ...item }))
+      : [];
+    setDraftSchedule(currentSched);
+    setKeep1230Column(currentSched.some((s) => s.startTime === '12:30'));
+    setEditError(null);
+    setEditSuccess(null);
+    setIsEditing(true);
+
+    try {
+      const res = await api.get('/timetables?includeRefs=true');
+      setComparisonTimetables(res.data?.data || timetables || []);
+    } catch (err) {
+      setComparisonTimetables(timetables || []);
+    }
+  };
+
+  const handleCancelEdit = () => {
+    setIsEditing(false);
+    setDraftSchedule(null);
+    setKeep1230Column(false);
+    setEditError(null);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!selectedTimetable || !draftSchedule) return;
+    try {
+      setSavingEdit(true);
+      setEditError(null);
+      const res = await api.put(`/timetables/${selectedTimetable._id}`, {
+        generatedSchedule: draftSchedule,
+      });
+      const updated = res.data?.data;
+      if (updated) {
+        setSelectedTimetable(updated);
+        setTimetables((prev) => prev.map((t) => (t._id === updated._id ? { ...t, ...updated } : t)));
+      }
+      setIsEditing(false);
+      setDraftSchedule(null);
+      setKeep1230Column(false);
+      setEditSuccess('Timetable changes saved to MongoDB.');
+      setTimeout(() => setEditSuccess(null), 4000);
+    } catch (err) {
+      const msg = err.response?.data?.error || err.message || 'Failed to save timetable changes.';
+      setEditError(msg);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -87,22 +150,76 @@ const Timetables = () => {
           <p className="text-sm text-gray-500">View and manage saved timetables from MongoDB for all divisions</p>
         </div>
         
-        <div className="flex items-center gap-3 print:hidden">
+        <div className="flex flex-wrap items-center gap-3 print:hidden">
+          {isAdmin && selectedTimetable && !isEditing && (
+            <button
+              onClick={handleStartEdit}
+              disabled={loading}
+              className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-lg shadow-md hover:shadow-lg active:scale-[0.98] transition-all duration-150 font-bold text-xs disabled:opacity-50"
+              title="Rearrange classes via Drag & Drop"
+            >
+              <FiEdit3 className="w-3.5 h-3.5" /> Edit
+            </button>
+          )}
+          {isAdmin && isEditing && (
+            <>
+              <button
+                onClick={handleSaveEdit}
+                disabled={savingEdit}
+                className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-md transition-all font-bold text-xs disabled:opacity-60"
+              >
+                <FiCheck /> {savingEdit ? 'Saving...' : 'Save'}
+              </button>
+              <button
+                onClick={handleCancelEdit}
+                disabled={savingEdit}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 rounded-lg shadow-sm transition-all font-bold text-xs disabled:opacity-60"
+              >
+                <FiX /> Cancel
+              </button>
+            </>
+          )}
           <button 
             onClick={() => fetchTimetables(selectedTimetable?._id)}
-            className="flex items-center gap-2 px-3.5 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 rounded-lg shadow-sm transition-all font-bold text-xs"
+            disabled={isEditing || savingEdit}
+            className="flex items-center gap-2 px-3.5 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 rounded-lg shadow-sm transition-all font-bold text-xs disabled:opacity-50"
             title="Refresh from MongoDB"
           >
             <FiRefreshCw className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
           <button 
             onClick={() => window.print()}
-            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg shadow-md transition-all font-bold text-xs"
+            disabled={isEditing}
+            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg shadow-md transition-all font-bold text-xs disabled:opacity-50"
           >
             <FiDownload /> Export PDF
           </button>
         </div>
       </div>
+
+      {editError && (
+        <div className="bg-red-50 border border-red-300 text-red-800 px-4 py-3 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 print:hidden">
+          <div className="flex items-center gap-2">
+            <FiAlertTriangle className="text-red-600 shrink-0" />
+            <span>{editError}</span>
+          </div>
+          <button type="button" onClick={() => setEditError(null)} className="text-red-600 hover:text-red-800 p-1">
+            <FiX />
+          </button>
+        </div>
+      )}
+
+      {editSuccess && (
+        <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 px-4 py-3 rounded-xl text-xs font-bold flex items-center justify-between gap-2 print:hidden">
+          <div className="flex items-center gap-2">
+            <FiCheck className="text-emerald-600 shrink-0" />
+            <span>{editSuccess}</span>
+          </div>
+          <button type="button" onClick={() => setEditSuccess(null)} className="text-emerald-600 hover:text-emerald-800 p-1">
+            <FiX />
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-6 print:block">
         {/* Filters & Sidebar */}
@@ -227,7 +344,14 @@ const Timetables = () => {
               </div>
             </div>
           ) : selectedTimetable ? (
-            <TimetableGrid schedule={selectedTimetable.generatedSchedule} timetable={selectedTimetable} />
+            <TimetableGrid
+              schedule={isEditing && draftSchedule ? draftSchedule : selectedTimetable.generatedSchedule}
+              timetable={selectedTimetable}
+              isEditing={isEditing}
+              onScheduleChange={setDraftSchedule}
+              otherTimetables={comparisonTimetables}
+              keep1230Column={keep1230Column}
+            />
           ) : (
             <div className="h-[500px] flex items-center justify-center bg-white rounded-xl shadow-sm border border-dashed border-gray-300">
               <p className="text-gray-400">No timetable selected or generated yet.</p>

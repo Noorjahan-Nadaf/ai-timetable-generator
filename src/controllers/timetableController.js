@@ -10,6 +10,7 @@ const TimetableSetting = require('../models/TimetableSetting');
 const { getRulesForSemester } = require('../config/timetableRules');
 const TimetableGenerator = require('../services/timetableGenerator');
 const ConflictChecker = require('../services/conflictChecker');
+const { validateTimetableEdit, normalizeScheduleEntries, extractId } = require('../services/timetableEditValidator');
 const WorkloadService = require('../services/workloadService');
 
 // @desc    Get faculty workload for a timetable
@@ -36,10 +37,52 @@ exports.getWorkload = async (req, res) => {
 // @access  Private
 exports.validateTimetable = async (req, res) => {
   try {
-    const { schedule } = req.body;
+    const { schedule, timetableId, semester, program, settings, otherTimetables } = req.body;
 
     if (!schedule || !Array.isArray(schedule)) {
       return res.status(400).json({ success: false, error: 'Schedule array is required' });
+    }
+
+    if (timetableId || semester || Array.isArray(otherTimetables)) {
+      let refTimetable = null;
+      if (timetableId) {
+        refTimetable = await Timetable.findById(timetableId).populate('division', 'divisionName semester program');
+      }
+      const targetSem = semester || refTimetable?.semester || 1;
+      const targetProg = program || refTimetable?.program || refTimetable?.division?.program || 'UG';
+      const targetSettings = settings || refTimetable?.settings || {};
+      const divName = refTimetable?.division?.divisionName || refTimetable?.roomAllocations?.divisionName || '';
+
+      let dbOthers = [];
+      if (Array.isArray(otherTimetables)) {
+        dbOthers = otherTimetables;
+      } else {
+        const query = timetableId ? { _id: { $ne: timetableId } } : {};
+        dbOthers = await Timetable.find(query)
+          .populate('division', 'divisionName semester program')
+          .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType')
+          .populate('generatedSchedule.faculty', 'name')
+          .populate('generatedSchedule.room', 'roomNumber')
+          .populate('generatedSchedule.labRoom', 'labName roomNumber')
+          .populate('generatedSchedule.labAssistants', 'name')
+          .populate('generatedSchedule.labFaculty', 'name')
+          .populate('generatedSchedule.batch', 'batchName');
+      }
+
+      const editReport = validateTimetableEdit({
+        schedule,
+        semester: targetSem,
+        program: targetProg,
+        settings: targetSettings,
+        currentTimetableId: timetableId,
+        currentDivisionName: divName,
+        otherTimetables: dbOthers,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: editReport,
+      });
     }
 
     const checker = new ConflictChecker(schedule);
@@ -1163,10 +1206,22 @@ exports.saveTimetableML = async (req, res) => {
 // @access  Private
 exports.getTimetables = async (req, res) => {
   try {
-    const timetables = await Timetable.find()
+    let query = Timetable.find()
       .populate('division')
-      .populate('createdBy', 'name')
-      .sort({ semester: 1, updatedAt: -1, createdAt: -1 });
+      .populate('createdBy', 'name');
+
+    if (req.query.includeRefs === 'true') {
+      query = query
+        .populate('generatedSchedule.subject')
+        .populate('generatedSchedule.faculty')
+        .populate('generatedSchedule.room')
+        .populate('generatedSchedule.labRoom')
+        .populate('generatedSchedule.labAssistants')
+        .populate('generatedSchedule.labFaculty')
+        .populate('generatedSchedule.batch');
+    }
+
+    const timetables = await query.sort({ semester: 1, updatedAt: -1, createdAt: -1 });
     res.status(200).json({ success: true, count: timetables.length, data: timetables });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -1215,7 +1270,77 @@ exports.createTimetable = async (req, res) => {
 // @access  Private (Admin)
 exports.updateTimetable = async (req, res) => {
   try {
-    const timetable = await Timetable.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const existing = await Timetable.findById(req.params.id).populate('division', 'divisionName semester program');
+    if (!existing) return res.status(404).json({ success: false, error: 'Timetable not found' });
+
+    const updatePayload = { ...req.body };
+    delete updatePayload._id;
+    if (updatePayload.division && typeof updatePayload.division === 'object') {
+      updatePayload.division = extractId(updatePayload.division) || existing.division?._id;
+    }
+
+    if (Array.isArray(req.body.generatedSchedule)) {
+      const otherTimetables = await Timetable.find({ _id: { $ne: existing._id } })
+        .populate('division', 'divisionName semester program')
+        .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType')
+        .populate('generatedSchedule.faculty', 'name')
+        .populate('generatedSchedule.room', 'roomNumber')
+        .populate('generatedSchedule.labRoom', 'labName roomNumber')
+        .populate('generatedSchedule.labAssistants', 'name')
+        .populate('generatedSchedule.labFaculty', 'name')
+        .populate('generatedSchedule.batch', 'batchName');
+
+      const validation = validateTimetableEdit({
+        schedule: req.body.generatedSchedule,
+        semester: updatePayload.semester || existing.semester,
+        program: updatePayload.program || existing.program || existing.division?.program || 'UG',
+        settings: updatePayload.settings || existing.settings || {},
+        currentTimetableId: existing._id,
+        currentDivisionName: existing.division?.divisionName || existing.roomAllocations?.divisionName || '',
+        otherTimetables,
+      });
+
+      if (!validation.valid) {
+        return res.status(400).json({
+          success: false,
+          error: validation.conflicts[0]?.message || 'Timetable edit contains scheduling conflicts.',
+          conflicts: validation.conflicts,
+        });
+      }
+
+      const divBatches = await Batch.find({ division: existing.division?._id || existing.division });
+      const batchByName = new Map();
+      divBatches.forEach((b) => {
+        if (b?.batchName) batchByName.set(String(b.batchName).trim().toUpperCase(), b._id);
+      });
+
+      const resolvedInputSchedule = req.body.generatedSchedule.map((entry) => {
+        if (entry?.batch && typeof entry.batch === 'object' && !entry.batch._id && entry.batch.batchName) {
+          const normName = String(entry.batch.batchName).trim().replace(/^batch\s*/i, '').toUpperCase();
+          const matchedBatchId = batchByName.get(normName);
+          if (matchedBatchId) {
+            return { ...entry, batch: matchedBatchId };
+          }
+        }
+        return entry;
+      });
+
+      updatePayload.generatedSchedule = normalizeScheduleEntries(resolvedInputSchedule);
+    }
+
+    const timetable = await Timetable.findByIdAndUpdate(req.params.id, updatePayload, {
+      new: true,
+      runValidators: true,
+    })
+      .populate('division')
+      .populate('generatedSchedule.subject')
+      .populate('generatedSchedule.faculty')
+      .populate('generatedSchedule.room')
+      .populate('generatedSchedule.labRoom')
+      .populate('generatedSchedule.labAssistants')
+      .populate('generatedSchedule.labFaculty')
+      .populate('generatedSchedule.batch');
+
     if (!timetable) return res.status(404).json({ success: false, error: 'Timetable not found' });
     const { syncAllTeacherWorkloads } = require('./teacherController');
     await syncAllTeacherWorkloads();

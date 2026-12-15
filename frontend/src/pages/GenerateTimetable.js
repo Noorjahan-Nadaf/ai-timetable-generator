@@ -3,8 +3,15 @@ import api from '../services/api';
 import { 
   FiCpu, FiCheckCircle, FiZap, FiSettings,
   FiRefreshCw, FiUsers, FiClock,
-  FiBookOpen, FiDownload, FiAlertTriangle, FiUpload
+  FiBookOpen, FiDownload, FiAlertTriangle, FiUpload,
+  FiEdit3, FiCheck, FiX, FiMove, FiAlertCircle
 } from 'react-icons/fi';
+import {
+  tryMoveGeneratorCell,
+  buildComparableTimetablesFromPreview,
+  isValidSlotForDay,
+  extractId as extractDragId,
+} from '../utils/timetableDragUtils';
 import Select from 'react-select';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
@@ -314,6 +321,17 @@ const GenerateTimetable = () => {
   const [savingToDb, setSavingToDb] = useState(false);
   const [isSavedToDb, setIsSavedToDb] = useState(false);
   const [showViewModal, setShowViewModal] = useState(false);
+  const [savedDbIds, setSavedDbIds] = useState({});
+  const [isPreviewEditing, setIsPreviewEditing] = useState(false);
+  const [previewEditSnapshot, setPreviewEditSnapshot] = useState(null);
+  const [previewKeep1230Map, setPreviewKeep1230Map] = useState({});
+  const [previewDragSource, setPreviewDragSource] = useState(null);
+  const [previewHoverTarget, setPreviewHoverTarget] = useState(null);
+  const [previewHoverValidation, setPreviewHoverValidation] = useState(null);
+  const [previewEditError, setPreviewEditError] = useState(null);
+  const [previewEditFeedback, setPreviewEditFeedback] = useState(null);
+  const [savingPreviewEdit, setSavingPreviewEdit] = useState(false);
+  const [savedDbTimetablesForEdit, setSavedDbTimetablesForEdit] = useState([]);
 
   const getDefaultStartTime = (sem) => {
     const s = parseInt(sem, 10);
@@ -1679,6 +1697,15 @@ const GenerateTimetable = () => {
     setProgress(10);
     setResult(null);
     setIsSavedToDb(false);
+    setSavedDbIds({});
+    setIsPreviewEditing(false);
+    setPreviewEditSnapshot(null);
+    setPreviewKeep1230Map({});
+    setPreviewDragSource(null);
+    setPreviewHoverTarget(null);
+    setPreviewHoverValidation(null);
+    setPreviewEditError(null);
+    setPreviewEditFeedback(null);
 
     const interval = setInterval(() => {
       setProgress(prev => (prev < 90 ? prev + 10 : prev));
@@ -2559,6 +2586,7 @@ const GenerateTimetable = () => {
     }
     try {
       setSavingToDb(true);
+      const newSavedIds = { ...savedDbIds };
       const semKeys = bySemesterResults ? Object.keys(bySemesterResults) : [];
       if (semKeys.length > 0) {
         for (const semStr of semKeys) {
@@ -2566,13 +2594,19 @@ const GenerateTimetable = () => {
           const semData = bySemesterResults[semStr];
           if (semData && semData.rawSchedules && Object.keys(semData.rawSchedules).length > 0) {
             const semStartTime = allStartTimes[semNum] || (semNum === parseInt(config.semester) ? startTime : getDefaultStartTime(semNum));
-            await api.post('/timetables/save-ml', {
+            const saveRes = await api.post('/timetables/save-ml', {
               semester: semNum,
               branch: config.branch || 'CSE',
               rawSchedules: semData.rawSchedules,
               divisions: allDivisions[semNum] || divisions,
               program: program || 'UG',
               startTime: semStartTime
+            });
+            (saveRes.data?.data || []).forEach((savedDoc) => {
+              const dName = savedDoc?.roomAllocations?.divisionName;
+              if (savedDoc?._id && dName) {
+                newSavedIds[`${semNum}_${dName}`] = savedDoc._id;
+              }
             });
             await api.post('/timetables/inputs', {
               semester: semNum,
@@ -2590,13 +2624,19 @@ const GenerateTimetable = () => {
       } else if (result.data.rawSchedules) {
         const targetSem = previewSemester || (cycle === 'odd' ? 1 : 2) || config.semester;
         const semStartTime = allStartTimes[targetSem] || (targetSem === parseInt(config.semester) ? startTime : getDefaultStartTime(targetSem));
-        await api.post('/timetables/save-ml', {
+        const saveRes = await api.post('/timetables/save-ml', {
           semester: targetSem,
           branch: config.branch || 'CSE',
           rawSchedules: result.data.rawSchedules,
           divisions: allDivisions[targetSem] || divisions,
           program: program || 'UG',
           startTime: semStartTime
+        });
+        (saveRes.data?.data || []).forEach((savedDoc) => {
+          const dName = savedDoc?.roomAllocations?.divisionName;
+          if (savedDoc?._id && dName) {
+            newSavedIds[`${targetSem}_${dName}`] = savedDoc._id;
+          }
         });
         await api.post('/timetables/inputs', {
           semester: targetSem,
@@ -2610,6 +2650,7 @@ const GenerateTimetable = () => {
           fixedTimings: allFixedTimings[targetSem] || fixedTimings
         });
       }
+      setSavedDbIds(newSavedIds);
       setIsSavedToDb(true);
       setShowPreview(true);
       await fetchFaculties();
@@ -2619,6 +2660,240 @@ const GenerateTimetable = () => {
     } finally {
       setSavingToDb(false);
     }
+  };
+
+  const handleStartPreviewEdit = async () => {
+    const activeData = bySemesterResults[previewSemester] || result?.data;
+    if (!activeData?.matrix) return;
+
+    const keepMap = {};
+    const collectKeep = (semKey, mat) => {
+      if (!mat) return;
+      keepMap[semKey] = {};
+      Object.entries(mat).forEach(([divKey, divObj]) => {
+        keepMap[semKey][divKey] = Object.values(divObj?.days || {}).some(
+          (dayObj) => dayObj && dayObj['12:30'] && dayObj['12:30'].type !== 'busy'
+        );
+      });
+    };
+
+    if (bySemesterResults && Object.keys(bySemesterResults).length > 0) {
+      Object.entries(bySemesterResults).forEach(([sKey, sData]) => collectKeep(sKey, sData?.matrix));
+    } else {
+      collectKeep(String(previewSemester), result?.data?.matrix);
+    }
+
+    setPreviewEditSnapshot({
+      bySemesterResults: JSON.parse(JSON.stringify(bySemesterResults || {})),
+      result: JSON.parse(JSON.stringify(result || null)),
+    });
+    setPreviewKeep1230Map(keepMap);
+    setPreviewDragSource(null);
+    setPreviewHoverTarget(null);
+    setPreviewHoverValidation(null);
+    setPreviewEditError(null);
+    setPreviewEditFeedback(null);
+    setShowPreview(true);
+    setIsPreviewEditing(true);
+
+    try {
+      const res = await api.get('/timetables?includeRefs=true');
+      setSavedDbTimetablesForEdit(res.data?.data || []);
+    } catch (_) {
+      setSavedDbTimetablesForEdit([]);
+    }
+  };
+
+  const handleCancelPreviewEdit = () => {
+    if (previewEditSnapshot) {
+      setBySemesterResults(previewEditSnapshot.bySemesterResults || {});
+      setResult(previewEditSnapshot.result || null);
+    }
+    setIsPreviewEditing(false);
+    setPreviewEditSnapshot(null);
+    setPreviewDragSource(null);
+    setPreviewHoverTarget(null);
+    setPreviewHoverValidation(null);
+    setPreviewEditError(null);
+    setPreviewEditFeedback(null);
+  };
+
+  const handleSavePreviewEdit = async () => {
+    try {
+      setSavingPreviewEdit(true);
+      setPreviewEditError(null);
+
+      if (isSavedToDb) {
+        const semKeys = bySemesterResults && Object.keys(bySemesterResults).length > 0
+          ? Object.keys(bySemesterResults)
+          : [String(previewSemester)];
+
+        for (const sKey of semKeys) {
+          const semNum = parseInt(sKey, 10);
+          const semData = bySemesterResults[sKey] || result?.data;
+          if (!semData?.rawSchedules) continue;
+
+          const updatedEntries = Object.entries(semData.rawSchedules);
+          const hasAllIds = updatedEntries.every(([dName]) => {
+            const stripped = dName.replace(/^Sem\s*\d+\s*/i, '').trim();
+            return Boolean(savedDbIds[`${semNum}_${stripped}`] || savedDbIds[`${semNum}_${dName}`]);
+          });
+
+          if (hasAllIds) {
+            for (const [dName, sched] of updatedEntries) {
+              const stripped = dName.replace(/^Sem\s*\d+\s*/i, '').trim();
+              const docId = savedDbIds[`${semNum}_${stripped}`] || savedDbIds[`${semNum}_${dName}`];
+              if (docId) {
+                await api.put(`/timetables/${docId}`, { generatedSchedule: sched });
+              }
+            }
+          } else {
+            const semStartTime = allStartTimes[semNum] || (semNum === parseInt(config.semester, 10) ? startTime : getDefaultStartTime(semNum));
+            const saveRes = await api.post('/timetables/save-ml', {
+              semester: semNum,
+              branch: config.branch || 'CSE',
+              rawSchedules: semData.rawSchedules,
+              divisions: allDivisions[semNum] || divisions,
+              program: program || 'UG',
+              startTime: semStartTime,
+            });
+            const refreshedIds = { ...savedDbIds };
+            (saveRes.data?.data || []).forEach((savedDoc) => {
+              const dName = savedDoc?.roomAllocations?.divisionName;
+              if (savedDoc?._id && dName) {
+                refreshedIds[`${semNum}_${dName}`] = savedDoc._id;
+              }
+            });
+            setSavedDbIds(refreshedIds);
+          }
+        }
+        await fetchFaculties();
+        setPreviewEditFeedback('Edited timetable updated in MongoDB (existing record updated, no duplicates).');
+      } else {
+        setPreviewEditFeedback('Schedule edits saved to preview. Click "Save to Database" to store in MongoDB.');
+      }
+
+      setIsPreviewEditing(false);
+      setPreviewEditSnapshot(null);
+      setPreviewDragSource(null);
+      setPreviewHoverTarget(null);
+      setPreviewHoverValidation(null);
+      setTimeout(() => setPreviewEditFeedback(null), 5000);
+    } catch (err) {
+      const msg = err.response?.data?.error || err.message || 'Failed to save edited timetable.';
+      setPreviewEditError(msg);
+    } finally {
+      setSavingPreviewEdit(false);
+    }
+  };
+
+  const evaluatePreviewDrop = (divId, division, is8amStart, divHas1230, sourceObj, targetDay, targetTime) => {
+    const semData = bySemesterResults[previewSemester] || result?.data;
+    const rawSched = semData?.rawSchedules?.[divId]
+      || semData?.rawSchedules?.[division?.divisionName]
+      || semData?.rawSchedules?.[`Sem ${previewSemester} ${divId}`]
+      || [];
+
+    const otherTimetables = buildComparableTimetablesFromPreview({
+      bySemesterResults,
+      fallbackResultData: result?.data,
+      excludeSem: previewSemester,
+      excludeDivKey: divId,
+      savedDbTimetables: savedDbTimetablesForEdit,
+    });
+
+    return tryMoveGeneratorCell({
+      divisionMatrix: division,
+      rawSchedule: rawSched,
+      source: sourceObj,
+      target: { day: targetDay, startTime: targetTime },
+      semester: previewSemester,
+      is8amStart,
+      has1230Slot: divHas1230,
+      divKey: divId,
+      otherTimetables,
+    });
+  };
+
+  const commitPreviewMove = (divId, division, is8amStart, divHas1230, sourceObj, targetDay, targetTime) => {
+    if (!isPreviewEditing || !sourceObj) return;
+    if (sourceObj.divId && sourceObj.divId !== divId) {
+      setPreviewEditError('Drag and drop slots within the same division timetable grid.');
+      setPreviewDragSource(null);
+      setPreviewHoverTarget(null);
+      setPreviewHoverValidation(null);
+      return;
+    }
+
+    if (sourceObj.day === targetDay && sourceObj.startTime === targetTime && !sourceObj.batchName && !sourceObj.batchKey) {
+      setPreviewDragSource(null);
+      setPreviewHoverTarget(null);
+      setPreviewHoverValidation(null);
+      return;
+    }
+
+    const moveRes = evaluatePreviewDrop(divId, division, is8amStart, divHas1230, sourceObj, targetDay, targetTime);
+    setPreviewDragSource(null);
+    setPreviewHoverTarget(null);
+    setPreviewHoverValidation(null);
+
+    if (!moveRes.valid) {
+      setPreviewEditError(moveRes.reason || 'Cannot drop class here due to a scheduling conflict.');
+      return;
+    }
+
+    setPreviewEditError(null);
+    setPreviewEditFeedback(moveRes.swapped ? `Swapped with ${targetDay} ${targetTime}` : `Moved to ${targetDay} ${targetTime}`);
+
+    setBySemesterResults((prev) => {
+      if (!prev || !prev[previewSemester]) return prev;
+      const semEntry = prev[previewSemester];
+      return {
+        ...prev,
+        [previewSemester]: {
+          ...semEntry,
+          matrix: {
+            ...(semEntry.matrix || {}),
+            [divId]: moveRes.nextMatrixDivision,
+          },
+          rawSchedules: {
+            ...(semEntry.rawSchedules || {}),
+            [divId]: moveRes.nextRawSchedule,
+          },
+        },
+      };
+    });
+
+    setResult((prev) => {
+      if (!prev?.data) return prev;
+      const d = prev.data;
+      const nextMatrix = { ...(d.matrix || {}) };
+      const nextRaw = { ...(d.rawSchedules || {}) };
+
+      if (Object.prototype.hasOwnProperty.call(nextMatrix, divId)) {
+        nextMatrix[divId] = moveRes.nextMatrixDivision;
+      }
+      const groupedMatrixKey = `Sem ${previewSemester} ${divId}`;
+      if (Object.prototype.hasOwnProperty.call(nextMatrix, groupedMatrixKey)) {
+        nextMatrix[groupedMatrixKey] = moveRes.nextMatrixDivision;
+      }
+
+      if (Object.prototype.hasOwnProperty.call(nextRaw, divId)) {
+        nextRaw[divId] = moveRes.nextRawSchedule;
+      }
+      if (Object.prototype.hasOwnProperty.call(nextRaw, groupedMatrixKey)) {
+        nextRaw[groupedMatrixKey] = moveRes.nextRawSchedule;
+      }
+
+      return {
+        ...prev,
+        data: {
+          ...d,
+          matrix: nextMatrix,
+          rawSchedules: nextRaw,
+        },
+      };
+    });
   };
 
   return (
@@ -3615,20 +3890,50 @@ const GenerateTimetable = () => {
                 <div className="flex flex-wrap items-center gap-3">
                   <button 
                     onClick={handleSaveTimetables} 
-                    disabled={savingToDb || isSavedToDb}
+                    disabled={savingToDb || isSavedToDb || isPreviewEditing}
                     className={`${
                       isSavedToDb 
                         ? 'bg-green-700 text-white cursor-default' 
                         : 'bg-blue-600 hover:bg-blue-700 text-white shadow-md'
                     } px-4 py-2 rounded-lg font-bold text-sm transition-colors flex items-center gap-2 ${
-                      savingToDb ? 'opacity-70 cursor-not-allowed' : ''
+                      (savingToDb || isPreviewEditing) ? 'opacity-60 cursor-not-allowed' : ''
                     }`}
                   >
                     <FiCheckCircle /> {savingToDb ? 'Saving to Database...' : isSavedToDb ? 'Saved to Database' : 'Save to Database'}
                   </button>
+                  {!isPreviewEditing ? (
+                    <button
+                      type="button"
+                      onClick={handleStartPreviewEdit}
+                      className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md hover:shadow-lg active:scale-[0.98] transition-all duration-150 flex items-center gap-2"
+                      title="Manually rearrange classes via Drag & Drop"
+                    >
+                      <FiEdit3 className="w-4 h-4" /> Edit
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleSavePreviewEdit}
+                        disabled={savingPreviewEdit}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md transition-colors flex items-center gap-2 disabled:opacity-60"
+                      >
+                        <FiCheck /> {savingPreviewEdit ? 'Saving...' : 'Save'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelPreviewEdit}
+                        disabled={savingPreviewEdit}
+                        className="bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 px-4 py-2 rounded-lg font-bold text-sm transition-colors flex items-center gap-2 disabled:opacity-60"
+                      >
+                        <FiX /> Cancel
+                      </button>
+                    </>
+                  )}
                   <button 
                     onClick={handleExportPDF} 
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md transition-colors flex items-center gap-2"
+                    disabled={isPreviewEditing}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md transition-colors flex items-center gap-2 disabled:opacity-60"
                   >
                     <FiDownload /> Export PDF
                   </button>
@@ -3640,6 +3945,54 @@ const GenerateTimetable = () => {
                   </button>
                 </div>
               </div>
+
+              {isPreviewEditing && (
+                <div className="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+                  <div className="flex items-center gap-2">
+                    <FiMove className="text-amber-700 shrink-0" />
+                    <span>
+                      <strong>Edit Mode Active:</strong> Drag any class or lab slot (or drag individual batch cards inside parallel labs) to an empty or swappable slot. Click a slot then click a target slot as an alternative.
+                    </span>
+                  </div>
+                  {previewDragSource && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewDragSource(null);
+                        setPreviewHoverTarget(null);
+                        setPreviewHoverValidation(null);
+                      }}
+                      className="px-2.5 py-1 bg-amber-200 hover:bg-amber-300 text-amber-900 rounded font-bold text-[11px]"
+                    >
+                      Clear Selection
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {previewEditError && (
+                <div className="bg-red-50 border border-red-300 text-red-800 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FiAlertCircle className="text-red-600 shrink-0" />
+                    <span>{previewEditError}</span>
+                  </div>
+                  <button type="button" onClick={() => setPreviewEditError(null)} className="text-red-600 hover:text-red-800 p-1">
+                    <FiX />
+                  </button>
+                </div>
+              )}
+
+              {previewEditFeedback && !previewEditError && (
+                <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FiCheck className="text-emerald-600 shrink-0" />
+                    <span>{previewEditFeedback}</span>
+                  </div>
+                  <button type="button" onClick={() => setPreviewEditFeedback(null)} className="text-emerald-600 hover:text-emerald-800 p-1">
+                    <FiX />
+                  </button>
+                </div>
+              )}
 
               {/* View Selection: Division View Only */}
               <div className="flex bg-gray-100 p-1.5 rounded-xl border border-gray-200">
@@ -3702,7 +4055,7 @@ const GenerateTimetable = () => {
                   return (
                   <div key={divId} id="timetable-preview" data-pdf-division={divId} className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 overflow-x-auto mb-8 last:mb-0 print:overflow-visible print:border-none print:shadow-none print:p-0 pdf-single-page">
                       {(() => {
-                        const divHas1230 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["12:30"] && dayObj["12:30"].type !== "busy");
+                        const divHas1230 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["12:30"] && dayObj["12:30"].type !== "busy") || (isPreviewEditing && Boolean(previewKeep1230Map[String(previewSemester)]?.[divId]));
                         const divHas0800 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["08:00"] && dayObj["08:00"].type !== "busy");
                         const effectiveDivStartTime = division.collegeStartTime || allStartTimes[previewSemester] || (previewSemester === parseInt(config.semester) ? startTime : getDefaultStartTime(previewSemester));
                         const is8amStart = effectiveDivStartTime === '08:00' || divHas0800;
@@ -3834,8 +4187,76 @@ const GenerateTimetable = () => {
                                     
                                     if (cell?.type === 'busy') return null;
 
+                                    const isHoveredCell = isPreviewEditing && previewHoverTarget?.divId === divId && previewHoverTarget?.day === day && previewHoverTarget?.time === slot.time;
+                                    const isSelectedCell = isPreviewEditing && previewDragSource?.divId === divId && previewDragSource?.day === day && previewDragSource?.time === slot.time && !previewDragSource?.batchName && !previewDragSource?.batchKey;
+                                    const canDropActive = isPreviewEditing && previewDragSource && previewDragSource.divId === divId;
+                                    const slotAllowedEmpty = canDropActive && !isHoveredCell
+                                      ? isValidSlotForDay({
+                                          day,
+                                          startTime: slot.time,
+                                          isLab: Boolean(previewDragSource.isLab),
+                                          is8amStart,
+                                          has1230Slot: divHas1230,
+                                        }).valid
+                                      : false;
+
+                                    const onEmptyDragOver = (e) => {
+                                      if (!isPreviewEditing || !previewDragSource) return;
+                                      e.preventDefault();
+                                      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                                      if (!previewHoverTarget || previewHoverTarget.divId !== divId || previewHoverTarget.day !== day || previewHoverTarget.time !== slot.time) {
+                                        setPreviewHoverTarget({ divId, day, time: slot.time });
+                                        if (previewDragSource.divId !== divId) {
+                                          setPreviewHoverValidation({ valid: false, reason: 'Drop inside the same division grid.' });
+                                        } else {
+                                          setPreviewHoverValidation(
+                                            evaluatePreviewDrop(divId, division, is8amStart, divHas1230, previewDragSource, day, slot.time)
+                                          );
+                                        }
+                                      }
+                                    };
+
+                                    const onEmptyDrop = (e) => {
+                                      if (!isPreviewEditing) return;
+                                      e.preventDefault();
+                                      let src = previewDragSource;
+                                      if (!src && e.dataTransfer) {
+                                        try { src = JSON.parse(e.dataTransfer.getData('text/plain')); } catch (_) { src = null; }
+                                      }
+                                      if (!src) return;
+                                      commitPreviewMove(divId, division, is8amStart, divHas1230, src, day, slot.time);
+                                    };
+
                                     if (!cell) {
-                                      return <td key={index} className="border border-gray-400 p-1 bg-white text-center text-gray-300"></td>;
+                                      let emptyClass = 'bg-white text-gray-300';
+                                      if (isPreviewEditing) {
+                                        if (isHoveredCell && previewHoverValidation) {
+                                          emptyClass = previewHoverValidation.valid
+                                            ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/80 text-emerald-700'
+                                            : 'ring-2 ring-inset ring-red-400 bg-red-50/80 cursor-not-allowed text-red-500';
+                                        } else if (slotAllowedEmpty) {
+                                          emptyClass = 'bg-indigo-50/20 border-dashed hover:bg-indigo-50/60 cursor-pointer text-indigo-400';
+                                        } else {
+                                          emptyClass = 'bg-white hover:bg-gray-50 text-gray-300';
+                                        }
+                                      }
+                                      return (
+                                        <td
+                                          key={index}
+                                          onDragOver={onEmptyDragOver}
+                                          onDrop={onEmptyDrop}
+                                          onClick={() => {
+                                            if (isPreviewEditing && previewDragSource) {
+                                              commitPreviewMove(divId, division, is8amStart, divHas1230, previewDragSource, day, slot.time);
+                                            }
+                                          }}
+                                          className={`border border-gray-400 p-1 text-center transition-all ${emptyClass}`}
+                                        >
+                                          {isPreviewEditing && slotAllowedEmpty && (
+                                            <span className="text-[10px] font-semibold select-none pointer-events-none">Drop here</span>
+                                          )}
+                                        </td>
+                                      );
                                     }
 
                                     const isLab = cell.type === 'lab';
@@ -3863,8 +4284,60 @@ const GenerateTimetable = () => {
                                           .filter(Boolean)
                                           .join(" / ")
                                       : (cell.displayLabel || (cell.batch?.batchName ? `${cell.subject?.subjectCode || ""} (${cell.batch.batchName})` : cell.subject?.subjectCode || ""));
+
+                                    let filledClass = isLab ? 'bg-indigo-50' : 'bg-white';
+                                    if (isPreviewEditing) {
+                                      if (isSelectedCell) {
+                                        filledClass = `${isLab ? 'bg-indigo-100/80' : 'bg-indigo-50/70'} opacity-65 ring-2 ring-inset ring-indigo-500 cursor-grabbing`;
+                                      } else if (isHoveredCell && previewHoverValidation) {
+                                        filledClass = previewHoverValidation.valid
+                                          ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/80 cursor-copy'
+                                          : 'ring-2 ring-inset ring-red-500 bg-red-50/80 cursor-not-allowed';
+                                      } else {
+                                        filledClass = `${isLab ? 'bg-indigo-50' : 'bg-white'} cursor-grab hover:ring-1 hover:ring-inset hover:ring-indigo-400`;
+                                      }
+                                    }
+
                                     return (
-                                      <td key={index} colSpan={colSpan} className={`border border-gray-400 p-1 text-center align-middle ${isLab ? 'bg-indigo-50' : 'bg-white'}`}>
+                                      <td
+                                        key={index}
+                                        colSpan={colSpan}
+                                        draggable={isPreviewEditing}
+                                        onDragStart={(e) => {
+                                          if (!isPreviewEditing) return;
+                                          const payload = { divId, day, startTime: slot.time, time: slot.time, isLab };
+                                          setPreviewDragSource(payload);
+                                          setPreviewEditError(null);
+                                          if (e.dataTransfer) {
+                                            e.dataTransfer.effectAllowed = 'move';
+                                            e.dataTransfer.setData('text/plain', JSON.stringify(payload));
+                                          }
+                                        }}
+                                        onDragOver={onEmptyDragOver}
+                                        onDrop={onEmptyDrop}
+                                        onDragEnd={() => {
+                                          setPreviewDragSource(null);
+                                          setPreviewHoverTarget(null);
+                                          setPreviewHoverValidation(null);
+                                        }}
+                                        onClick={() => {
+                                          if (!isPreviewEditing) return;
+                                          if (previewDragSource) {
+                                            commitPreviewMove(divId, division, is8amStart, divHas1230, previewDragSource, day, slot.time);
+                                          } else {
+                                            setPreviewDragSource({ divId, day, startTime: slot.time, time: slot.time, isLab });
+                                            setPreviewEditError(null);
+                                          }
+                                        }}
+                                        className={`border border-gray-400 p-1 text-center align-middle transition-all ${filledClass}`}
+                                      >
+                                        {isPreviewEditing && (
+                                          <div className="flex justify-end mb-0.5 print:hidden">
+                                            <span className="inline-flex items-center text-[9px] text-indigo-500 bg-indigo-50/80 px-1 rounded">
+                                              <FiMove className="w-2.5 h-2.5" />
+                                            </span>
+                                          </div>
+                                        )}
                                         {isLab && cell.subject?.subjectName && (
                                           <div className="font-semibold text-[10px] text-gray-700">{cell.subject.subjectName}</div>
                                         )}
@@ -3872,6 +4345,49 @@ const GenerateTimetable = () => {
                                           {isLab ? labBatchLabel : (cell.subject?.subjectCode || '')}
                                           {roomString ? ` (${isLab ? roomString : `R N ${roomString}`})` : ''}
                                         </div>
+                                        {isPreviewEditing && isLab && Array.isArray(cell.batches) && cell.batches.length > 1 && (
+                                          <div className="flex flex-wrap justify-center gap-1 mt-1 print:hidden">
+                                            {cell.batches.map((b, bIdx) => {
+                                              const bCode = b.subject?.subjectCode || b.subject?.subjectName || 'Lab';
+                                              const bLabel = b.batchName || `B${bIdx + 1}`;
+                                              const bDragging = previewDragSource?.divId === divId && previewDragSource?.day === day && previewDragSource?.time === slot.time && previewDragSource?.batchName === bLabel;
+                                              return (
+                                                <span
+                                                  key={bIdx}
+                                                  draggable
+                                                  onDragStart={(e) => {
+                                                    e.stopPropagation();
+                                                    const bPayload = {
+                                                      divId,
+                                                      day,
+                                                      startTime: slot.time,
+                                                      time: slot.time,
+                                                      isLab: true,
+                                                      batchKey: extractDragId(b.batch) || bLabel,
+                                                      batchName: bLabel,
+                                                      subjectKey: extractDragId(b.subject) || b.subject?.subjectCode || b.subject?.subjectName,
+                                                    };
+                                                    setPreviewDragSource(bPayload);
+                                                    setPreviewEditError(null);
+                                                    if (e.dataTransfer) {
+                                                      e.dataTransfer.effectAllowed = 'move';
+                                                      e.dataTransfer.setData('text/plain', JSON.stringify(bPayload));
+                                                    }
+                                                  }}
+                                                  onDragEnd={() => {
+                                                    setPreviewDragSource(null);
+                                                    setPreviewHoverTarget(null);
+                                                    setPreviewHoverValidation(null);
+                                                  }}
+                                                  title={`Drag only Batch ${bLabel}`}
+                                                  className={`px-1.5 py-0.5 text-[9px] font-bold rounded border border-indigo-300 bg-white text-indigo-800 cursor-grab hover:bg-indigo-100 ${bDragging ? 'opacity-50 ring-2 ring-indigo-500' : ''}`}
+                                                >
+                                                  {bLabel}: {bCode}
+                                                </span>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
                                         {isLab && cell.pairLabel && (
                                           <div className="text-[9px] font-bold text-indigo-700">Batches: {cell.pairLabel}</div>
                                         )}

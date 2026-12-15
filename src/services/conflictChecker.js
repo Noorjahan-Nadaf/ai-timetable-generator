@@ -1,6 +1,6 @@
 /**
  * Timetable Conflict Detection Service
- *
+ *This checks whether the generated timetable contains conflicts.
  * Handles:
  *  - Faculty overlaps
  *  - Room/Lab overlaps

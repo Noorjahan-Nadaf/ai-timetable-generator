@@ -1,3 +1,13 @@
+# /*
+# *Examples:
+#  *- Faculty double booking
+#  *- Room double booking
+#  *- Student batch overlap
+#  *- Lab duration (2 hours)
+#  *- Faculty workload limits
+#  *- Unnecessary gaps
+#  *- Valid time slots 
+# */
 import random
 import time
 import math
