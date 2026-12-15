@@ -5,23 +5,29 @@ const AuthContext = createContext();
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
-  const [role, setRole] = useState(localStorage.getItem('role') || null);
+  const [role, setRole] = useState(() => {
+    localStorage.removeItem('role');
+    return sessionStorage.getItem('role') || null;
+  });
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const initAuth = async () => {
-      const token = localStorage.getItem('token');
+      localStorage.removeItem('token');
+      localStorage.removeItem('role');
+      const token = sessionStorage.getItem('token');
       if (token) {
         try {
           const userData = await authService.getCurrentUser();
           const userObj = userData.data;
           setUser(userObj);
           setRole(userObj.role);
-          localStorage.setItem('role', userObj.role);
+          sessionStorage.setItem('role', userObj.role);
         } catch (err) {
           authService.logout();
           setRole(null);
-          localStorage.removeItem('role');
+          sessionStorage.removeItem('role');
+    localStorage.removeItem('role');
         }
       }
       setLoading(false);
@@ -42,7 +48,7 @@ export const AuthProvider = ({ children }) => {
     };
     setUser(userObj);
     setRole(userObj.role);
-    localStorage.setItem('role', userObj.role);
+    sessionStorage.setItem('role', userObj.role);
     return resData;
   };
 
@@ -59,7 +65,7 @@ export const AuthProvider = ({ children }) => {
     };
     setUser(userObj);
     setRole(userObj.role);
-    localStorage.setItem('role', userObj.role);
+    sessionStorage.setItem('role', userObj.role);
     return resData;
   };
 
@@ -67,6 +73,7 @@ export const AuthProvider = ({ children }) => {
     authService.logout();
     setUser(null);
     setRole(null);
+    sessionStorage.removeItem('role');
     localStorage.removeItem('role');
   };
 

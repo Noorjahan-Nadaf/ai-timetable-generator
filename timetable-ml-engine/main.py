@@ -2,6 +2,7 @@ import random
 import time
 import math
 import re
+import functools
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -31,6 +32,7 @@ SLOTS = ["08:00", "09:00", "10:30", "11:30", "12:30", "14:30", "15:30"]
 
 MAX_DAILY_WORKING_HOURS = 5
 
+@functools.lru_cache(maxsize=2048)
 def normalize_room_identifier(val):
     if not val:
         return ""
@@ -86,26 +88,19 @@ LAB_END_TIMES = {
     5: "16:30"
 }
 
-def get_semester_timing_config(semester: int = 1, start_time: Optional[str] = None):
-    # Default based on semester:
-    # Odd: 1st & 5th sem -> 8:00 AM; 3rd & 7th sem -> 9:00 AM
-    # Even: 2nd sem -> 8:00 AM; 4th & 6th sem -> 9:00 AM (8th sem -> 9:00 AM)
+@functools.lru_cache(maxsize=64)
+def _cached_semester_timing_config(semester: int = 1, start_time: Optional[str] = None):
     if start_time is not None and str(start_time).strip() != "":
         is_8am_start = ("8" in str(start_time))
     else:
         is_8am_start = int(semester) in [1, 2, 5]
 
     if is_8am_start:
-        global_start_idx = 0
-        allowed_theory_indices = [0, 1, 2, 3, 5, 6]
-        valid_lab_start_indices = [0, 2, 5]
-        saturday_valid_indices = [0, 1, 2, 3]
-    else:
-        global_start_idx = 1
-        allowed_theory_indices = [1, 2, 3, 4, 5, 6]
-        valid_lab_start_indices = [2, 5]
-        saturday_valid_indices = [1, 2, 3, 4]
-    return global_start_idx, allowed_theory_indices, valid_lab_start_indices, saturday_valid_indices
+        return (0, (0, 1, 2, 3, 5, 6), (0, 2, 5), (0, 1, 2, 3))
+    return (1, (1, 2, 3, 4, 5, 6), (2, 5), (1, 2, 3, 4))
+
+def get_semester_timing_config(semester: int = 1, start_time: Optional[str] = None):
+    return _cached_semester_timing_config(int(semester) if semester is not None else 1, str(start_time) if start_time is not None else None)
 
 def is_audit_extra_subject(sub):
     name = (sub.get('subjectName') or '').lower()
@@ -1506,21 +1501,36 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         # Distribute across days without conflicts: prefer days not yet used for this subject
         used_days = subject_days_used[div_name].setdefault(sub_id, set())
 
-        def _theory_gap_rank(d_q, s_q):
-            occ_q = {s for (dd, s) in occupied.get(div_name, set()) if dd == d_q}
-            occ_q.update(s for (dd, s) in reserved_fixed.get(div_name, set()) if dd == d_q)
-            for (b_div, _, b_slot) in batch_occupied:
-                if b_div == div_name and b_slot[0] == d_q:
-                    occ_q.add(b_slot[1])
+        # Precompute per-day occupied slot state once for this division before sorting candidates
+        is_8am_q = (global_start_idx == 0)
+        occ_by_day = {d_k: set() for d_k in DAYS}
+        for (dd, s) in occupied.get(div_name, set()):
+            if dd in occ_by_day: occ_by_day[dd].add(s)
+        for (dd, s) in reserved_fixed.get(div_name, set()):
+            if dd in occ_by_day: occ_by_day[dd].add(s)
+        for (b_div, _, b_slot) in batch_occupied:
+            if b_div == div_name and b_slot[0] in occ_by_day:
+                occ_by_day[b_slot[0]].add(b_slot[1])
+
+        base_day_stats = {}
+        for d_k in DAYS:
+            occ_q = occ_by_day[d_k]
             if not occ_q:
-                return (0, 1)
-            day_allowed_q = [s for s in allowed_theory_indices if s in saturday_valid_indices] if d_q == 'Saturday' else allowed_theory_indices
-            is_8am_q = (global_start_idx == 0)
+                base_day_stats[d_k] = None
+                continue
+            day_allowed_q = [s for s in allowed_theory_indices if s in saturday_valid_indices] if d_k == 'Saturday' else allowed_theory_indices
             b_mn, b_mx = min(occ_q), max(occ_q)
-            b_gaps = len({s for s in day_allowed_q if b_mn <= s <= b_mx and (not is_8am_q or s != 4)} - occ_q)
-            comb_q = occ_q | {s_q}
-            a_mn, a_mx = min(comb_q), max(comb_q)
-            a_gaps = len({s for s in day_allowed_q if a_mn <= s <= a_mx and (not is_8am_q or s != 4)} - comb_q)
+            b_gaps = sum(1 for s in day_allowed_q if b_mn <= s <= b_mx and (not is_8am_q or s != 4) and s not in occ_q)
+            base_day_stats[d_k] = (occ_q, day_allowed_q, b_gaps)
+
+        def _theory_gap_rank(d_q, s_q):
+            st_q = base_day_stats.get(d_q)
+            if not st_q:
+                return (0, 1)
+            occ_q, day_allowed_q, b_gaps = st_q
+            a_mn = min(occ_q) if s_q >= min(occ_q) else s_q
+            a_mx = max(occ_q) if s_q <= max(occ_q) else s_q
+            a_gaps = sum(1 for s in day_allowed_q if a_mn <= s <= a_mx and (not is_8am_q or s != 4) and s != s_q and s not in occ_q)
             adj_pen = 0 if ((s_q - 1) in occ_q or (s_q + 1) in occ_q or (is_8am_q and ((s_q == 5 and 3 in occ_q) or (s_q == 3 and 5 in occ_q)))) else 1
             return (a_gaps - b_gaps, adj_pen)
 
@@ -1537,12 +1547,13 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
             rest.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0), random.random()))
             shuffled_slots = morning + rest
         elif entry_mode == "dynamic":
+            rank_cache = {(d, s): _theory_gap_rank(d, s) for (d, s) in available_slots}
             shuffled_slots = sorted(
                 available_slots,
                 key=lambda x: (
                     1 if x[0] in used_days else 0,
-                    _theory_gap_rank(x[0], x[1])[0],
-                    _theory_gap_rank(x[0], x[1])[1],
+                    rank_cache[x][0],
+                    rank_cache[x][1],
                     1 if x[0] == 'Saturday' else 0,
                     x[1],
                     random.random()
@@ -1959,9 +1970,16 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None,
                 best_score = (float('inf'), float('inf'), 999, 999)
                 is_8am = (global_start_idx == 0)
 
+                # Precompute slot compatibility table once per (division, day)
+                slot_ok_map = {
+                    (ei, s): slot_ok_for_entry(non_fixed_entries[ei], s)
+                    for ei in range(k)
+                    for s in available
+                }
+
                 def _match_entries_to_slots(slots_tuple):
                     if k <= 5:
-                        ok_mat = [[slot_ok_for_entry(non_fixed_entries[ei], slots_tuple[si]) for si in range(k)] for ei in range(k)]
+                        ok_mat = [[slot_ok_map[(ei, slots_tuple[si])] for si in range(k)] for ei in range(k)]
                         best_c = [k + 1]
                         best_assign = [list(range(k))]
                         used_e = [False] * k
@@ -1983,24 +2001,26 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None,
                                         return
                         _dfs(0, 0)
                         return best_c[0], [non_fixed_entries[ei] for ei in best_assign[0]]
-                    cl = sum(1 for idx, entry in enumerate(non_fixed_entries) if not slot_ok_for_entry(entry, slots_tuple[idx]))
+                    cl = sum(1 for idx, _ in enumerate(non_fixed_entries) if not slot_ok_map[(idx, slots_tuple[idx])])
                     return cl, non_fixed_entries
 
                 for comb in itertools.combinations(available, k):
                     comb_sorted = sorted(comb)
-                    comb_clashes, matched_entries = _match_entries_to_slots(comb_sorted)
                     comb_set = set(comb_sorted)
                     combined = reserved_slots | comb_set
                     if not combined:
                         continue
                     min_s, max_s = min(combined), max(combined)
                     if is_8am:
-                        allowed_range = [s for s in day_allowed_indices if min_s <= s <= max_s and s != 4]
+                        gaps = sum(1 for s in day_allowed_indices if min_s <= s <= max_s and s != 4 and s not in combined)
                     else:
-                        allowed_range = [s for s in day_allowed_indices if min_s <= s <= max_s]
-                    gaps = len(set(allowed_range) - combined)
-                    
-                    # Strictly prioritize 0 external faculty/room clashes, then minimum gaps, then earlier ending time
+                        gaps = sum(1 for s in day_allowed_indices if min_s <= s <= max_s and s not in combined)
+
+                    # Prune early if best_score already achieved 0 clashes and this gap profile cannot improve
+                    if best_score[0] == 0 and (0, gaps, max_s, min_s) >= best_score:
+                        continue
+
+                    comb_clashes, matched_entries = _match_entries_to_slots(comb_sorted)
                     score = (comb_clashes, gaps, max_s, min_s)
                     if score < best_score:
                         best_score = score
@@ -2144,6 +2164,7 @@ def repair_individual_labs(
         is_full_class = any(s.get('batch') == 'Full Class' for s in sub_sessions)
 
         other_faculty_time = set()
+        other_nonfixed_faculty_time = set()
         other_room_time = set()
         other_batch_time = set()
         other_full_class_slots = set()
@@ -2164,6 +2185,7 @@ def repair_individual_labs(
             o_dur = other['session'].get('duration', 1)
             o_div = other['session'].get('division', 'DIV-A')
             o_is_lab = other['session'].get('type') == 'lab_group'
+            o_is_fixed_or_elec = bool(other.get('fixed') or other['session'].get('type') == 'elective_group')
 
             for off in range(o_dur):
                 s_num = o_slot + off
@@ -2172,7 +2194,11 @@ def repair_individual_labs(
                     o_teachers = o_teachers if isinstance(o_teachers, list) else [o_teachers]
                     for t in o_teachers:
                         t_id = str(t.get('_id') or t.get('id') or '') if isinstance(t, dict) else ''
-                        if t_id: other_faculty_time.add((o_day, s_num, t_id))
+                        if t_id:
+                            if o_is_fixed_or_elec:
+                                other_faculty_time.add((o_day, s_num, t_id))
+                            else:
+                                other_nonfixed_faculty_time.add((o_day, s_num, t_id))
                     o_rooms = other.get('room', [])
                     o_rooms = o_rooms if isinstance(o_rooms, list) else [o_rooms]
                     for r in o_rooms:
@@ -2180,7 +2206,7 @@ def repair_individual_labs(
                             for rf in ('_id', 'id', 'roomNumber', 'labName'):
                                 rv = str(r.get(rf) or '')
                                 if rv: other_room_time.add((o_day, s_num, normalize_room_identifier(rv)))
-                    if other.get('fixed') or other['session'].get('type') == 'elective_group':
+                    if o_is_fixed_or_elec:
                         other_fixed_division_slots.add((o_div, o_day, s_num))
                     else:
                         other_nonfixed_division_slots.add((o_div, o_day, s_num))
@@ -2207,7 +2233,7 @@ def repair_individual_labs(
                                 rv = str(rm.get(rf) or '')
                                 if rv: other_room_time.add((o_day, s_num, normalize_room_identifier(rv)))
 
-        def try_resolve_resources_for_repair(d, s_idx, allow_room_swap=False, allow_unmapped_fac_swap=False):
+        def try_resolve_resources_for_repair(d, s_idx, allow_room_swap=False, allow_unmapped_fac_swap=False, ignore_nonfixed_theory=False):
             slots = [(d, s_idx + off) for off in range(duration)]
             new_rooms = []
             new_teachers = []
@@ -2280,6 +2306,10 @@ def repair_individual_labs(
                     for (fd, fs, f_tid) in other_faculty_time:
                         if fd == day and fs == slot_num:
                             slot_busy_facs.add(f_tid)
+                    if not ignore_nonfixed_theory:
+                        for (fd, fs, f_tid) in other_nonfixed_faculty_time:
+                            if fd == day and fs == slot_num:
+                                slot_busy_facs.add(f_tid)
 
                 for t_pos, t in enumerate(t_grp):
                     t_id = str(t.get('_id') or t.get('id') or '') if isinstance(t, dict) else ''
@@ -2336,7 +2366,9 @@ def repair_individual_labs(
                     if not ignore_nonfixed_theory and (div_name, day, slot_num) in other_nonfixed_division_slots:
                         return True, None, None
 
-            res_teachers, res_rooms = try_resolve_resources_for_repair(d, s_idx, allow_room_swap, allow_unmapped_fac_swap)
+            res_teachers, res_rooms = try_resolve_resources_for_repair(
+                d, s_idx, allow_room_swap, allow_unmapped_fac_swap, ignore_nonfixed_theory=ignore_nonfixed_theory
+            )
             if res_teachers is None or res_rooms is None:
                 return True, None, None
             return False, res_teachers, res_rooms
@@ -2542,10 +2574,11 @@ def get_hard_lab_conflict_detail(individual, in_memory_bookings=None, semester=1
 
     return None
 
-def has_hard_lab_conflicts(individual, in_memory_bookings=None, semester=1, start_time=None):
+def has_hard_lab_conflicts(individual, in_memory_bookings=None, semester=1, start_time=None, quiet=False):
     detail = get_hard_lab_conflict_detail(individual, in_memory_bookings, semester, start_time)
     if detail:
-        print(f"[LAB_CONFLICT_CHECK] {detail}")
+        if not quiet:
+            print(f"[LAB_CONFLICT_CHECK] {detail}")
         return True
     return False
 
@@ -2970,8 +3003,9 @@ def mutate(
     return individual
 
 def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timings, faculty_max_workloads, global_start_idx=0, semester=1, entry_mode="dynamic", divisions_info=None, start_time=None, in_memory_bookings=None, program="UG", labs_config=None):
-    POPULATION_SIZE = 100 
-    GENERATIONS = 300
+    POPULATION_SIZE = 70
+    GENERATIONS = 160
+    MAX_GA_SECONDS = 40.0
 
     div_names = list(set(s.get('division', 'DIV-A') for s in sessions))
     div_info_list = divisions_info or [{'name': d} for d in div_names]
@@ -2980,26 +3014,48 @@ def run_genetic_algorithm(sessions, teachers, faculty_mapping, rooms, fixed_timi
         d_name = d.get('name', f'DIV-{idx}')
         div_room_map[d_name] = match_room_for_division(d, rooms, idx)
 
+    ga_start_ts = time.time()
     population = [create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings, global_start_idx, semester, entry_mode, divisions_info, start_time, program, in_memory_bookings, faculty_max_workloads, labs_config=labs_config) for _ in range(POPULATION_SIZE)]
     best_individual = None
     best_fitness = float('inf')
+    stagnant_gens = 0
+    elite_scored = []
+
     for generation in range(GENERATIONS):
-        scored = [
-            (calculate_fitness(x, teachers, faculty_max_workloads, global_start_idx, semester, start_time, in_memory_bookings), x)
-            for x in population
-        ]
+        if elite_scored and generation > 0:
+            scored = elite_scored + [
+                (calculate_fitness(x, teachers, faculty_max_workloads, global_start_idx, semester, start_time, in_memory_bookings), x)
+                for x in population[len(elite_scored):]
+            ]
+        else:
+            scored = [
+                (calculate_fitness(x, teachers, faculty_max_workloads, global_start_idx, semester, start_time, in_memory_bookings), x)
+                for x in population
+            ]
         scored.sort(key=lambda pair: pair[0])
         population = [pair[1] for pair in scored]
         current_best = scored[0][0]
         if current_best < best_fitness:
             best_individual = copy_individual(population[0])
             best_fitness = current_best
-        if best_fitness == 0: break
-        next_generation = [copy_individual(ind) for ind in population[:2]]
+            stagnant_gens = 0
+        else:
+            stagnant_gens += 1
+
+        if best_fitness == 0:
+            break
+        if generation >= 25 and stagnant_gens >= 25:
+            if not has_hard_lab_conflicts(best_individual, in_memory_bookings, semester, start_time, quiet=True):
+                break
+        if generation >= 10 and (time.time() - ga_start_ts) >= MAX_GA_SECONDS:
+            break
+
+        elite_scored = [(scored[i][0], copy_individual(scored[i][1])) for i in range(min(2, len(scored)))]
+        next_generation = [pair[1] for pair in elite_scored]
         while len(next_generation) < POPULATION_SIZE:
             parent1, parent2 = random.choice(population[:10]), random.choice(population[:10])
             child = crossover(parent1, parent2)
-            child = mutate(child, teachers, rooms, global_start_idx, 0.1, semester, div_room_map, start_time, fixed_timings=fixed_timings, in_memory_bookings=in_memory_bookings, labs_config=labs_config)
+            child = mutate(child, teachers, rooms, global_start_idx, 0.15, semester, div_room_map, start_time, fixed_timings=fixed_timings, in_memory_bookings=in_memory_bookings, labs_config=labs_config)
             next_generation.append(child)
         population = next_generation
     if best_individual:

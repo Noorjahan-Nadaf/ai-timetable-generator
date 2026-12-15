@@ -238,8 +238,9 @@ const isMathematicsChemistryOrPhysics = (subject, semester) => {
   return (
     isMathsSubject(subject, semester, 'UG') ||
     name.includes('chemistry') ||
-    code.includes('CHE') ||
-    dept.includes('chem') ||
+    /\bchem/.test(name) ||
+    /\bche\b/.test(code.toLowerCase()) ||
+    /\bchem/.test(dept) ||
     name.includes('physics') ||
     (/\bphys/.test(name) && !name.includes('physical')) ||
     code.includes('PHY') ||
@@ -869,22 +870,58 @@ exports.generateTimetableML = async (req, res) => {
     };
 
     // 3. Make HTTP request to the Python FastAPI microservice with Auto-Repair loop
-    console.log("Sending data to Python ML Engine...");
+    const http = require('http');
+    const mlBaseUrl = process.env.ML_ENGINE_URL || 'http://127.0.0.1:8000';
+    const mlEndpoint = new URL('/api/ml/generate', mlBaseUrl);
+    const ML_REQUEST_TIMEOUT_MS = Number(process.env.ML_ENGINE_TIMEOUT_MS) || 600000;
 
-    let mlData = null;
+    const postToMlEngine = (bodyObj) => new Promise((resolve, reject) => {
+      const bodyStr = JSON.stringify(bodyObj);
+      const options = {
+        hostname: mlEndpoint.hostname,
+        port: Number(mlEndpoint.port) || 8000,
+        path: mlEndpoint.pathname + mlEndpoint.search,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr)
+        }
+      };
+      const reqOut = http.request(options, (resp) => {
+        const chunks = [];
+        resp.on('data', chunk => chunks.push(chunk));
+        resp.on('end', () => {
+          resolve({
+            status: resp.statusCode || 500,
+            ok: (resp.statusCode || 500) >= 200 && (resp.statusCode || 500) < 300,
+            text: Buffer.concat(chunks).toString('utf8')
+          });
+        });
+      });
+      reqOut.setTimeout(ML_REQUEST_TIMEOUT_MS, () => {
+        const timeoutErr = new Error(`Python ML Engine timed out after ${Math.round(ML_REQUEST_TIMEOUT_MS / 1000)}s`);
+        timeoutErr.code = 'ETIMEDOUT';
+        reqOut.destroy(timeoutErr);
+      });
+      reqOut.on('error', (err) => reject(err));
+      reqOut.write(bodyStr);
+      reqOut.end();
+    });
+
+    console.log(`Sending data to Python ML Engine (${mlEndpoint.href})...`);
+
+    let bestMlData = null;
+    let lowestConflicts = Infinity;
+    let prevConflicts = null;
     let attempts = 0;
-    const maxAttempts = 5;
+    const maxAttempts = 3;
 
     while (attempts < maxAttempts) {
       attempts++;
-      const pythonResponse = await fetch('http://127.0.0.1:8000/api/ml/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const pythonResponse = await postToMlEngine(payload);
 
       if (!pythonResponse.ok) {
-        const errorText = await pythonResponse.text();
+        const errorText = pythonResponse.text;
         if (pythonResponse.status === 400 || pythonResponse.status === 422) {
           let detail = errorText;
           try {
@@ -899,15 +936,30 @@ exports.generateTimetableML = async (req, res) => {
         throw new Error(`Python engine responded with status: ${pythonResponse.status} - ${errorText}`);
       }
 
-      mlData = await pythonResponse.json();
-      const conflictMsg = mlData.message || '';
+      const candidateData = JSON.parse(pythonResponse.text);
+      const conflictMsg = candidateData.message || '';
+      const conflictMatch = conflictMsg.match(/Conflicts:\s*(\d+)/i);
+      const conflictVal = conflictMatch ? Number(conflictMatch[1]) : (conflictMsg.includes('Conflicts: 0') ? 0 : 1);
 
-      if (conflictMsg.includes('Conflicts: 0')) {
+      if (conflictVal < lowestConflicts) {
+        lowestConflicts = conflictVal;
+        bestMlData = candidateData;
+      }
+
+      if (conflictVal === 0 || conflictMsg.includes('Conflicts: 0')) {
         console.log(`Timetable generated cleanly with 0 conflicts on attempt ${attempts}`);
         break;
       }
+
+      if (prevConflicts !== null && conflictVal === prevConflicts) {
+        console.warn(`Attempt ${attempts} produced identical score (${conflictMsg}); using best schedule without redundant retries.`);
+        break;
+      }
+      prevConflicts = conflictVal;
       console.warn(`Attempt ${attempts} had minor conflicts (${conflictMsg}), retrying auto-repair...`);
     }
+
+    const mlData = bestMlData;
 
     // 4. Return the response to the frontend
     res.status(200).json({
@@ -918,9 +970,17 @@ exports.generateTimetableML = async (req, res) => {
 
   } catch (error) {
     console.error("ML Engine Error:", error);
-    res.status(500).json({
+    const isConnRefused = error.code === 'ECONNREFUSED' || error.cause?.code === 'ECONNREFUSED';
+    const isTimeout = error.code === 'ETIMEDOUT' || error.cause?.code === 'UND_ERR_HEADERS_TIMEOUT';
+    const statusCode = isConnRefused ? 503 : (isTimeout ? 504 : 500);
+    const friendlyMsg = isConnRefused
+      ? 'Failed to connect to Python ML Engine on port 8000 (connection refused). Ensure FastAPI is running.'
+      : isTimeout
+        ? `Python ML Engine timed out while generating timetable: ${error.message}`
+        : error.message;
+    res.status(statusCode).json({
       success: false,
-      error: error.message.includes('fetch') ? 'Failed to connect to Python ML Engine. Is it running on port 8000?' : error.message,
+      error: friendlyMsg,
       details: error.stack
     });
   }

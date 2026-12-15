@@ -43,8 +43,8 @@ body {
 /* Print Overrides */
 @media print {
   @page {
-    size: A4 landscape;
-    margin: 8mm;
+    size: A3 landscape;
+    margin: 6mm;
   }
   
   body {
@@ -100,7 +100,44 @@ body {
     padding: 2px !important;
   }
 
-  th min-width, td min-width {
+  th, td {
     min-width: 0 !important;
+  }
+
+  /* Keep complete timetable grid AND Course Details together on one A3 landscape page */
+  .pdf-single-page {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  .pdf-single-page:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+
+  .pdf-grid-section {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .pdf-courses-section {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  table.timetable-grid-table th,
+  table.timetable-grid-table td {
+    padding: 3px 4px !important;
+    font-size: 9px !important;
+    line-height: 1.15 !important;
+  }
+
+  .pdf-courses-section th,
+  .pdf-courses-section td {
+    padding: 3px 5px !important;
+    font-size: 9.5px !important;
+    line-height: 1.15 !important;
   }
 }

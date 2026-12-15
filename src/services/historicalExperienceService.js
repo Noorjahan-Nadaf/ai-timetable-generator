@@ -88,6 +88,83 @@ function matchTeacher(rawName, dbTeachers) {
   return bestCandidate;
 }
 
+// Canonicalize subject title for exact subject-specific matching (avoids cross-subject substring leaks)
+function canonicalSubjectKey(name) {
+  let s = (name || '').toLowerCase();
+  // Strip trailing parenthetical abbreviations e.g. (Phy), (CED), (ACP), (Maths - II), (CN), (ADSA)
+  s = s.replace(/\([^)]*\)\s*$/g, ' ');
+  s = s.replace(/\b(ai\s*(&|and)\s*ml|aiml)\b/gi, 'artificial intelligence and machine learning');
+  s = s.replace(/\bfor\s+(?:cse|cs)\s+stream\b/gi, ' ');
+  s = s.replace(/\b(laboratory|labs|lab)\b/gi, ' ');
+  s = s.replace(/[–—-]/g, ' ');
+  s = s.replace(/[^a-z0-9 ]/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  s = s
+    .replace(/\biv\b/g, '4')
+    .replace(/\biii\b/g, '3')
+    .replace(/\bii\b/g, '2')
+    .replace(/\bi\b/g, '1');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function extractCleanCodes(rawCodes) {
+  const arr = Array.isArray(rawCodes) ? rawCodes : [rawCodes];
+  const tokens = [];
+  arr.forEach(item => {
+    String(item || '')
+      .split(/(?:\s+or\s+|[\s\/,])+/i)
+      .map(c => c.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().trim())
+      .filter(Boolean)
+      .forEach(c => tokens.push(c));
+  });
+  return tokens;
+}
+
+function inferProgramFromCodes(codes) {
+  if (!codes || codes.length === 0) return null;
+  const hasPG = codes.some(c => /^\d{2}P/i.test(c));
+  const hasUG = codes.some(c => /^\d{2}U|^22(MAT|PHY|CHE|POP|PLC|CED|IDT|ESC|ETC|ENG|SK|PWS|ICO)|^(MA|EE)\d{3}$/i.test(c));
+  if (hasPG && !hasUG) return 'PG';
+  if (hasUG && !hasPG) return 'UG';
+  return null;
+}
+
+function isHistoricalRecordForSubject(sub, h) {
+  const subCodeClean = (sub.subjectCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().trim();
+  const hCodes = extractCleanCodes(h.courseCodes);
+
+  // 1. Exact course code match
+  if (subCodeClean.length >= 4 && hCodes.includes(subCodeClean)) {
+    return true;
+  }
+
+  // 2. Prevent PG vs UG cross-matching on name fallback
+  const hProgram = inferProgramFromCodes(hCodes);
+  if (sub.program && hProgram && hProgram !== sub.program) {
+    return false;
+  }
+
+  // 3. Exact canonical title equality (never unsafe substring matching)
+  const subCanon = canonicalSubjectKey(sub.subjectName);
+  const hCanon = canonicalSubjectKey(h.subjectName);
+  if (!subCanon || subCanon !== hCanon) {
+    return false;
+  }
+
+  // 4. Distinguish pure theory vs pure lab when both share the same title
+  const hasLecture = (sub.lectureHours || 0) > 0 || (sub.tutorialHours || 0) > 0;
+  const hasPractical = (sub.practicalHours || 0) > 0;
+  const subIsPureLab = sub.subjectType === 'lab' || (hasPractical && !hasLecture);
+  const subIsPureTheory = !hasPractical && sub.subjectType !== 'lab' && sub.subjectType !== 'project';
+  const hIsLab = /\b(laboratory|labs|lab)\b/i.test(h.subjectName || '') ||
+    hCodes.some(c => /L\d+$/.test(c));
+
+  if (subIsPureLab && !hIsLab) return false;
+  if (subIsPureTheory && hIsLab) return false;
+
+  return true;
+}
+
 // Normalize subject title for robust fuzzy matching
 function normalizeSubjectTitle(name) {
   return (name || '')
@@ -102,27 +179,25 @@ function normalizeSubjectTitle(name) {
 
 // Match Excel subject string & course code against database Subject collection
 function matchSubject(rawSubject, rawCode, dbSubjects) {
-  // 1. Match by course code
+  // 1. Exact course code match
   if (rawCode) {
-    const cleanCodes = rawCode.split(/[\/,]/).map(c => c.trim().replace(/[^a-zA-Z0-9]/g, '').toUpperCase());
+    const cleanCodes = extractCleanCodes(rawCode);
     const matchByCode = dbSubjects.find(s => {
-      const subCodeClean = (s.subjectCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-      return cleanCodes.some(c => c && (c === subCodeClean || subCodeClean.includes(c) || c.includes(subCodeClean)));
+      const subCodeClean = (s.subjectCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().trim();
+      return subCodeClean.length >= 4 && cleanCodes.includes(subCodeClean);
     });
     if (matchByCode) return matchByCode;
   }
 
-  // 2. Match by normalized subject name
+  // 2. Exact normalized or canonical subject name match
   const normRaw = normalizeSubjectTitle(rawSubject);
-  if (!normRaw) return null;
+  const canonRaw = canonicalSubjectKey(rawSubject);
+  if (!normRaw && !canonRaw) return null;
 
-  let matchByName = dbSubjects.find(s => normalizeSubjectTitle(s.subjectName) === normRaw);
-  if (matchByName) return matchByName;
-
-  // Substring match
-  matchByName = dbSubjects.find(s => {
+  const matchByName = dbSubjects.find(s => {
     const normDb = normalizeSubjectTitle(s.subjectName);
-    return normRaw.length > 5 && normDb.length > 5 && (normRaw.includes(normDb) || normDb.includes(normRaw));
+    const canonDb = canonicalSubjectKey(s.subjectName);
+    return (normRaw && normDb === normRaw) || (canonRaw && canonDb === canonRaw);
   });
 
   return matchByName || null;
@@ -253,64 +328,13 @@ async function importHistoricalExcel(filePathOrBuffer = null) {
   };
 }
 
-/**
- * Get experience rankings for a specific subject
- * Returns teachers ordered descending by allotment count.
- * Includes equal counts.
- * Returns fallback faculty if no records exist.
- */
-async function getSubjectExperienceRanking(subjectId) {
-  const subject = await Subject.findById(subjectId).lean();
-  if (!subject) {
-    throw new Error('Subject not found');
-  }
+function buildRankingsForSubject(sub, allHistorical, allTeachers) {
+  const matching = allHistorical.filter(h => isHistoricalRecordForSubject(sub, h));
 
-  const allTeachers = await Teacher.find({}).lean();
-  const subCodeClean = (subject.subjectCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-  const subNorm = normalizeSubjectTitle(subject.subjectName);
-
-  // Find historical records matching subject
-  const records = await HistoricalExperience.find({
-    $or: [
-      { matchedSubject: subject._id },
-      { courseCodes: { $regex: new RegExp(subCodeClean, 'i') } },
-      { subjectNormalized: subNorm }
-    ]
-  }).lean();
-
-  // If lab subject, also search for lab variations (e.g. without 'laboratory' or with 'lab')
-  let additionalRecords = [];
-  if (subject.practicalHours > 0 || subject.subjectType === 'lab') {
-    const rawLabRegex = new RegExp(subNorm.replace(/lab/g, '').trim(), 'i');
-    additionalRecords = await HistoricalExperience.find({
-      $and: [
-        { subjectNormalized: { $regex: rawLabRegex } },
-        {
-          $or: [
-            { subjectName: { $regex: /lab|laboratory/i } },
-            { courseCodes: { $regex: new RegExp(subCodeClean, 'i') } }
-          ]
-        }
-      ]
-    }).lean();
-  }
-
-  const combinedRecords = [...records];
-  const seenIds = new Set(records.map(r => r._id.toString()));
-  for (const ar of additionalRecords) {
-    if (!seenIds.has(ar._id.toString())) {
-      combinedRecords.push(ar);
-      seenIds.add(ar._id.toString());
-    }
-  }
-
-  // Aggregate by matched teacher ID
-  const teacherStats = new Map(); // teacherId -> { count, isTop, years, rawNames }
-
-  for (const rec of combinedRecords) {
+  const teacherStats = new Map();
+  for (const rec of matching) {
     let tId = rec.matchedTeacher ? rec.matchedTeacher.toString() : null;
     if (!tId) {
-      // Try late-match
       const matchedT = matchTeacher(rec.teacherName, allTeachers);
       if (matchedT) tId = matchedT._id.toString();
     }
@@ -322,40 +346,34 @@ async function getSubjectExperienceRanking(subjectId) {
       academicYears: new Set(),
       rawNames: new Set()
     };
-
     current.count += (rec.allotmentCount || 1);
     if (rec.isTopTeacher) current.isTop = true;
     (rec.academicYears || []).forEach(y => current.academicYears.add(y));
     current.rawNames.add(rec.teacherName);
-
     teacherStats.set(tId, current);
   }
 
   const hasHistoricalRecords = teacherStats.size > 0;
-
-  let rankedTeachers = [];
+  let rankings = [];
 
   if (hasHistoricalRecords) {
-    rankedTeachers = Array.from(teacherStats.entries()).map(([teacherId, stats]) => {
-      const teacherObj = allTeachers.find(t => t._id.toString() === teacherId);
+    rankings = Array.from(teacherStats.entries()).map(([teacherId, stats]) => {
+      const t = allTeachers.find(teach => teach._id.toString() === teacherId);
       return {
         teacherId,
-        teacherName: teacherObj ? teacherObj.name : Array.from(stats.rawNames)[0],
-        department: teacherObj ? teacherObj.department : '',
+        teacherName: t ? t.name : Array.from(stats.rawNames)[0] || 'Unknown',
+        department: t ? t.department : '',
         allotmentCount: stats.count,
         isTopTeacher: stats.isTop,
         academicYears: Array.from(stats.academicYears),
         hasHistoricalRecord: true
       };
     });
-
-    // Sort descending by allotment count (include equal counts)
-    rankedTeachers.sort((a, b) => b.allotmentCount - a.allotmentCount);
+    rankings.sort((a, b) => b.allotmentCount - a.allotmentCount);
   } else {
-    // Fallback: all eligible faculty for this subject's department
-    const subDeptLower = (subject.department || '').toLowerCase();
-    const subNameLower = (subject.subjectName || '').toLowerCase();
-    const subCodeLower = (subject.subjectCode || '').toLowerCase();
+    const subDeptLower = (sub.department || '').toLowerCase();
+    const subNameLower = (sub.subjectName || '').toLowerCase();
+    const subCodeLower = (sub.subjectCode || '').toLowerCase();
     const isPhysEdOrYoga =
       subNameLower.includes('physical education') ||
       subNameLower.includes('yoga') ||
@@ -376,17 +394,16 @@ async function getSubjectExperienceRanking(subjectId) {
         const d = (t.department || '').toLowerCase();
         return d.includes('phys') && !d.includes('physical');
       });
-    } else if (subNameLower.includes('chem') || subDeptLower.includes('chem')) {
-      eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('chem'));
+    } else if (subNameLower.includes('chemistry') || /\bchem/.test(subNameLower) || subDeptLower.includes('chemistry') || /\bchem/.test(subDeptLower)) {
+      eligible = allTeachers.filter(t => /\bchem/.test((t.department || '').toLowerCase()));
     } else if (subNameLower.includes('elect') || subDeptLower.includes('elect')) {
       eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('elect'));
     } else {
       eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('cse') || (t.department || '').toLowerCase().includes('computer'));
     }
-
     if (eligible.length === 0) eligible = allTeachers;
 
-    rankedTeachers = eligible.map(t => ({
+    rankings = eligible.map(t => ({
       teacherId: t._id.toString(),
       teacherName: t.name,
       department: t.department,
@@ -398,12 +415,30 @@ async function getSubjectExperienceRanking(subjectId) {
   }
 
   return {
-    subjectId: subject._id,
-    subjectCode: subject.subjectCode,
-    subjectName: subject.subjectName,
+    subjectId: sub._id,
+    subjectCode: sub.subjectCode,
+    subjectName: sub.subjectName,
     hasHistoricalRecords,
-    rankings: rankedTeachers
+    rankings
   };
+}
+
+/**
+ * Get experience rankings for a specific subject
+ * Returns teachers ordered descending by allotment count.
+ * Includes equal counts.
+ * Returns fallback faculty if no records exist.
+ */
+async function getSubjectExperienceRanking(subjectId) {
+  const subject = await Subject.findById(subjectId).lean();
+  if (!subject) {
+    throw new Error('Subject not found');
+  }
+
+  const allTeachers = await Teacher.find({}).lean();
+  const allHistorical = await HistoricalExperience.find({}).lean();
+
+  return buildRankingsForSubject(subject, allHistorical, allTeachers);
 }
 
 /**
@@ -419,107 +454,8 @@ async function getAllSubjectsRankings(semester = null, program = null) {
   const allHistorical = await HistoricalExperience.find({}).lean();
 
   const results = {};
-
   for (const sub of subjects) {
-    const subCodeClean = (sub.subjectCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    const subNorm = normalizeSubjectTitle(sub.subjectName);
-
-    const matching = allHistorical.filter(h => {
-      if (h.matchedSubject && h.matchedSubject.toString() === sub._id.toString()) return true;
-      if (h.courseCodes && h.courseCodes.some(c => c && c.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().includes(subCodeClean))) return true;
-      if (h.subjectNormalized === subNorm) return true;
-      if (sub.practicalHours > 0 || sub.subjectType === 'lab') {
-        const rawLabRegex = subNorm.replace(/lab/g, '').trim();
-        if (rawLabRegex.length > 5 && h.subjectNormalized.includes(rawLabRegex)) return true;
-      }
-      return false;
-    });
-
-    const teacherStats = new Map();
-    for (const rec of matching) {
-      let tId = rec.matchedTeacher ? rec.matchedTeacher.toString() : null;
-      if (!tId) {
-        const matchedT = matchTeacher(rec.teacherName, allTeachers);
-        if (matchedT) tId = matchedT._id.toString();
-      }
-      if (!tId) continue;
-
-      const current = teacherStats.get(tId) || { count: 0, isTop: false, academicYears: new Set() };
-      current.count += (rec.allotmentCount || 1);
-      if (rec.isTopTeacher) current.isTop = true;
-      (rec.academicYears || []).forEach(y => current.academicYears.add(y));
-      teacherStats.set(tId, current);
-    }
-
-    const hasHistoricalRecords = teacherStats.size > 0;
-    let rankings = [];
-
-    if (hasHistoricalRecords) {
-      rankings = Array.from(teacherStats.entries()).map(([teacherId, stats]) => {
-        const t = allTeachers.find(teach => teach._id.toString() === teacherId);
-        return {
-          teacherId,
-          teacherName: t ? t.name : 'Unknown',
-          department: t ? t.department : '',
-          allotmentCount: stats.count,
-          isTopTeacher: stats.isTop,
-          academicYears: Array.from(stats.academicYears),
-          hasHistoricalRecord: true
-        };
-      });
-      rankings.sort((a, b) => b.allotmentCount - a.allotmentCount);
-    } else {
-      // Fallback
-      const subDeptLower = (sub.department || '').toLowerCase();
-      const subNameLower = (sub.subjectName || '').toLowerCase();
-      const subCodeLower = (sub.subjectCode || '').toLowerCase();
-      const isPhysEdOrYoga =
-        subNameLower.includes('physical education') ||
-        subNameLower.includes('yoga') ||
-        subCodeLower.includes('pyk') ||
-        subDeptLower.includes('physical education');
-
-      let eligible = allTeachers;
-      if (isPhysEdOrYoga) {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('physical education'));
-      } else if (subNameLower.includes('math') || subDeptLower.includes('math')) {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('math'));
-      } else if (
-        subNameLower.includes('physics') ||
-        (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) ||
-        (subDeptLower.includes('phys') && !subDeptLower.includes('physical'))
-      ) {
-        eligible = allTeachers.filter(t => {
-          const d = (t.department || '').toLowerCase();
-          return d.includes('phys') && !d.includes('physical');
-        });
-      } else if (subNameLower.includes('chem') || subDeptLower.includes('chem')) {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('chem'));
-      } else if (subNameLower.includes('elect') || subDeptLower.includes('elect')) {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('elect'));
-      } else {
-        eligible = allTeachers.filter(t => (t.department || '').toLowerCase().includes('cse') || (t.department || '').toLowerCase().includes('computer'));
-      }
-      if (eligible.length === 0) eligible = allTeachers;
-
-      rankings = eligible.map(t => ({
-        teacherId: t._id.toString(),
-        teacherName: t.name,
-        department: t.department,
-        allotmentCount: 0,
-        isTopTeacher: false,
-        academicYears: [],
-        hasHistoricalRecord: false
-      }));
-    }
-
-    results[sub._id.toString()] = {
-      subjectId: sub._id,
-      subjectCode: sub.subjectCode,
-      subjectName: sub.subjectName,
-      hasHistoricalRecords,
-      rankings
-    };
+    results[sub._id.toString()] = buildRankingsForSubject(sub, allHistorical, allTeachers);
   }
 
   return results;

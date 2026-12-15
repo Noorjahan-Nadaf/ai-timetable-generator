@@ -88,7 +88,8 @@ const TimetableGrid = ({ schedule, timetable }) => {
   ) : null;
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4 pdf-single-page print:gap-2">
+      <div className="pdf-grid-section flex flex-col gap-4 print:gap-2">
       {timetable && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-50/90 via-purple-50/50 to-white p-3.5 rounded-xl border border-indigo-100 shadow-2xs">
           {/* Left Corner Division, Student Count & Room */}
@@ -273,8 +274,9 @@ const TimetableGrid = ({ schedule, timetable }) => {
           </tbody>
         </table>
       </div>
+      </div>
 
-      <div className="overflow-x-auto bg-white rounded shadow border border-gray-300 p-2 mt-4 print:overflow-visible print:border-none print:shadow-none print:p-0">
+      <div className="pdf-courses-section overflow-x-auto bg-white rounded shadow border border-gray-300 p-2 mt-4 print:overflow-visible print:border-none print:shadow-none print:p-0 print:mt-2">
         <table className="w-full border-collapse border border-gray-400 text-sm">
           <thead>
             <tr className="bg-gray-100">

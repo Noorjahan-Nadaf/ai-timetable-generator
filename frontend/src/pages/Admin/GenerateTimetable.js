@@ -335,7 +335,7 @@ const GenerateTimetable = () => {
 
                               const isMath = subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math');
                               const isPhysics = subNameLower.includes('physics') || subNameLower.includes('phys') || subCodeLower.includes('phy') || subDeptLower.includes('physics') || subDeptLower.includes('phys');
-                              const isChemistry = subNameLower.includes('chemistry') || subNameLower.includes('chem') || subCodeLower.includes('che') || subDeptLower.includes('chemistry') || subDeptLower.includes('chem');
+                              const isChemistry = subNameLower.includes('chemistry') || /\bchem/.test(subNameLower) || /\bche\b/.test(subCodeLower) || /^2\d*che/i.test(subCodeLower) || subDeptLower.includes('chemistry') || /\bchem/.test(subDeptLower);
                               const isHumanities = subNameLower.includes('writing') || subNameLower.includes('english') || subNameLower.includes('uhv') || subNameLower.includes('value') || subNameLower.includes('kannada') || subNameLower.includes('constitution') || subNameLower.includes('health') || subNameLower.includes('humanities') || subNameLower.includes('professional');
 
                               let filteredFaculties = faculties;

@@ -6,7 +6,8 @@ import {
   FiBookOpen, FiDownload, FiAlertTriangle, FiUpload
 } from 'react-icons/fi';
 import Select from 'react-select';
-import html2pdf from 'html2pdf.js';
+import { jsPDF } from 'jspdf';
+import html2canvas from 'html2canvas';
 
 const normalizeSubjectTitle = (name) => {
   return (name || '')
@@ -151,7 +152,7 @@ const isMathematicsChemistryOrPhysics = (subject, semester) => {
   const dept = (subject?.department || '').toLowerCase();
 
   const isMath = isMathsSubject(subject, sem, 'UG');
-  const isChem = name.includes('chemistry') || name.includes('chem') || code.includes('che') || code.includes('ch1') || dept.includes('chemistry') || dept.includes('chem');
+  const isChem = name.includes('chemistry') || /\bchem/.test(name) || /\bche\b/.test(code) || /^2\d*che/i.test(code) || dept.includes('chemistry') || /\bchem/.test(dept);
   const isPhys = name.includes('physics') || (/\bphys/.test(name) && !name.includes('physical')) || code.includes('phy') || ((dept.includes('physics') || dept.includes('phys')) && !dept.includes('physical'));
 
   return isMath || isChem || isPhys;
@@ -256,12 +257,14 @@ const formatSlotLabel = (t) => {
 };
 
 const GenerateTimetable = () => {
-  const [cycle, setCycle] = useState('odd');
+  const [cycle, setCycle] = useState('');
   const [genMode, setGenMode] = useState('priority');
   const [allFacultyMappings, setAllFacultyMappings] = useState({});
   const [allFixedTimings, setAllFixedTimings] = useState({});
   const [historicalRankings, setHistoricalRankings] = useState({});
   const [importingExperience, setImportingExperience] = useState(false);
+  const [labAsstModal, setLabAsstModal] = useState(null);
+  const [labAsstSearch, setLabAsstSearch] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [config, setConfig] = useState({
@@ -399,20 +402,6 @@ const GenerateTimetable = () => {
       return [1, 2, 3, 4].includes(s);
     }
     return Number.isInteger(s) && s >= 1 && s <= 8;
-  };
-
-  const handleSemBatchCountChange = async (count) => {
-    setSemBatchCount(count);
-    if (config.semester) {
-      setAllSemBatchCounts(prev => ({ ...prev, [config.semester]: count }));
-    }
-    // Update all lab subjects in this semester with the new batch count
-    const labSubs = subjects.filter(s => (s.practicalHours || 0) > 0 || s.subjectType === 'lab');
-    for (const sub of labSubs) {
-      if (sub.isFullClassLab) continue;
-      setSubjects(prev => prev.map(s => s._id === sub._id ? { ...s, numberOfBatches: count } : s));
-      try { await api.put(`/subjects/${sub._id}`, { numberOfBatches: count }); } catch(e) { console.error('Batch count save failed', e); }
-    }
   };
 
   const getDefaultBatchCount = (sem) => {
@@ -668,8 +657,10 @@ const GenerateTimetable = () => {
   const getProgramSemesters = (prog = program) =>
     Array.from({ length: prog === 'PG' ? 4 : 8 }, (_, index) => index + 1);
 
-  const getGroupedSemesters = () =>
-    getProgramSemesters().filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0));
+  const getGroupedSemesters = () => {
+    if (!program || !cycle) return [];
+    return getProgramSemesters().filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0));
+  };
 
   const getAllSemestersForCycle = getGroupedSemesters;
 
@@ -741,9 +732,10 @@ const GenerateTimetable = () => {
   };
 
   const handleProgramChange = async (newProgram) => {
+    if (newProgram === program) return;
     setProgram(newProgram);
-    const validSems = getProgramSemesters(newProgram)
-      .filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0));
+    setCycle('');
+    setGenMode('priority');
 
     loadedSemesterRef.current = null;
     hydratedSemestersRef.current = {};
@@ -753,50 +745,57 @@ const GenerateTimetable = () => {
     allEntryModesRef.current = {};
     allStartTimesRef.current = {};
     allSemBatchCountsRef.current = {};
+    allDivisionsRef.current = {};
     setAllFacultyMappings({});
     setAllFixedTimings({});
     setAllSubjects({});
     setAllEntryModes({});
     setAllStartTimes({});
     setAllSemBatchCounts({});
+    setAllDivisions({});
+    setSubjects([]);
     setFacultyMapping({});
     setFixedTimings({});
     setSavedSemesters({});
-
-    let targetSem = config.semester;
-    if (!validSems.includes(config.semester)) {
-      targetSem = cycle === 'odd' ? 1 : 2;
-      latestRequestedSemRef.current = targetSem;
-      setConfig(prev => ({ ...prev, semester: targetSem }));
-      setPreviewSemester(targetSem);
-      setStartTime(getDefaultStartTime(targetSem));
-    }
+    setResult(null);
+    setBySemesterResults({});
 
     const defaultStr = newProgram === 'PG' ? 30 : 120;
     setTotalStudentStrength(defaultStr);
-
-    // Build fresh initial divisions for the new program to prevent UG strength 60 clashing with PG 30-capacity rooms
-    const freshAllDivs = {};
-    validSems.forEach(s => {
-      freshAllDivs[s] = newProgram === 'PG'
+    setDivisions(
+      newProgram === 'PG'
         ? [{ name: 'DIV-A', strength: 30 }]
-        : [{ name: 'DIV-A', strength: 60 }, { name: 'DIV-B', strength: 60 }];
-    });
-    allDivisionsRef.current = freshAllDivs;
-    setAllDivisions(freshAllDivs);
+        : [{ name: 'DIV-A', strength: 60 }, { name: 'DIV-B', strength: 60 }]
+    );
 
-    const updatedRooms = await fetchRooms(newProgram, freshAllDivs);
-    autoAllocateRoomsAllSemesters(validSems, updatedRooms, freshAllDivs, newProgram);
+    await fetchRooms(newProgram, {});
   };
 
   const handleCycleChange = (newCycle) => {
+    if (!program) return;
     setCycle(newCycle);
     setGenMode('priority');
     const prioritySem = newCycle === 'odd' ? 1 : 2;
-    switchToSemesterState(prioritySem, { updatePreview: true, skipAutoAllocate: true });
-    const cycleSems = getProgramSemesters()
+    const cycleSems = getProgramSemesters(program)
       .filter(semester => semester % 2 === (newCycle === 'odd' ? 1 : 0));
-    autoAllocateRoomsAllSemesters(cycleSems, rooms, null, program);
+
+    const nextAllDivs = { ...allDivisionsRef.current };
+    let divsInitialized = false;
+    cycleSems.forEach(s => {
+      if (!Array.isArray(nextAllDivs[s]) || nextAllDivs[s].length === 0) {
+        nextAllDivs[s] = program === 'PG'
+          ? [{ name: 'DIV-A', strength: 30 }]
+          : [{ name: 'DIV-A', strength: 60 }, { name: 'DIV-B', strength: 60 }];
+        divsInitialized = true;
+      }
+    });
+    if (divsInitialized) {
+      allDivisionsRef.current = nextAllDivs;
+      setAllDivisions(nextAllDivs);
+    }
+
+    switchToSemesterState(prioritySem, { updatePreview: true, skipAutoAllocate: true });
+    autoAllocateRoomsAllSemesters(cycleSems, rooms, nextAllDivs, program);
   };
 
   const handleModeChange = (newMode) => {
@@ -877,9 +876,12 @@ const GenerateTimetable = () => {
       const res = await api.get('/rooms', { params: { program: prog } });
       const roomList = res.data.data || [];
       setRooms(roomList);
-      const sems = getProgramSemesters(prog)
-        .filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0));
-      autoAllocateRoomsAllSemesters(sems, roomList, customDivs, prog);
+      const sems = (prog && cycle)
+        ? getProgramSemesters(prog).filter(semester => semester % 2 === (cycle === 'odd' ? 1 : 0))
+        : [];
+      if (sems.length > 0) {
+        autoAllocateRoomsAllSemesters(sems, roomList, customDivs, prog);
+      }
       return roomList;
     } catch (err) {
       console.error('Error fetching rooms', err);
@@ -1167,14 +1169,14 @@ const GenerateTimetable = () => {
   }, []);
 
   useEffect(() => {
-    if (config.semester && config.branch) {
-      fetchSubjects(program || 'UG');
+    if (program && cycle && config.semester && config.branch) {
+      fetchSubjects(program);
       fetchFaculties();
       fetchLabs();
-      fetchHistoricalRankings(program || 'UG');
+      fetchHistoricalRankings(program);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.semester, config.branch, program]);
+  }, [config.semester, config.branch, program, cycle]);
 
   const getGeneratedWorkloadsFromSchedules = (rawSchedules) => {
     const workloads = {};
@@ -1662,6 +1664,10 @@ const GenerateTimetable = () => {
       alert('Please select a program (UG or PG) before generating.');
       return;
     }
+    if (!cycle) {
+      alert('Please select an academic cycle (Odd Semester or Even Semester) before generating.');
+      return;
+    }
 
     const activeProg = program || 'UG';
     const activeBranch = config.branch || 'CSE';
@@ -2110,22 +2116,157 @@ const GenerateTimetable = () => {
     }
   };
 
-  const handleExportPDF = () => {
-    const element = document.getElementById('timetable-preview-container') || document.getElementById('timetable-preview');
-    if (!element) {
-      alert('No timetable preview found to export.');
+  const handleExportPDF = async () => {
+    if (!showPreview) {
+      setShowPreview(true);
+      setActiveTab('division');
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+
+    const container = document.getElementById('timetable-preview-container') || document.getElementById('timetable-preview');
+    if (!container) {
+      alert('No timetable preview found to export. Please click "Show Preview" first.');
       return;
     }
-    
-    const opt = {
-      margin:       0.4,
-      filename:     `Timetable_${program || 'UG'}_Sem${previewSemester || config.semester}_${config.branch || 'CSE'}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2, useCORS: true },
-      jsPDF:        { unit: 'in', format: 'a4', orientation: 'landscape' }
-    };
 
-    html2pdf().set(opt).from(element).save();
+    const filename = `Timetable_${program || 'UG'}_Sem${previewSemester || config.semester}_${config.branch || 'CSE'}.pdf`;
+    const divisionBlocks = Array.from(container.querySelectorAll('[data-pdf-division]'));
+    const targets = divisionBlocks.length > 0 ? divisionBlocks : [container];
+
+    const overlay = document.createElement('div');
+    overlay.style.position = 'fixed';
+    overlay.style.inset = '0';
+    overlay.style.background = 'rgba(255, 255, 255, 0.94)';
+    overlay.style.zIndex = '99999';
+    overlay.style.display = 'flex';
+    overlay.style.alignItems = 'center';
+    overlay.style.justifyContent = 'center';
+    overlay.style.fontSize = '15px';
+    overlay.style.fontWeight = '800';
+    overlay.style.color = '#312e81';
+    overlay.textContent = 'Generating single-page PDF, please wait...';
+    document.body.appendChild(overlay);
+
+    const stage = document.createElement('div');
+    stage.style.position = 'fixed';
+    stage.style.left = '0';
+    stage.style.top = '0';
+    stage.style.width = '1400px';
+    stage.style.background = '#ffffff';
+    stage.style.zIndex = '99998';
+    stage.style.pointerEvents = 'none';
+    document.body.appendChild(stage);
+
+    try {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+
+      const prepareDivisionClone = (node) => {
+        const clone = node.cloneNode(true);
+        clone.style.width = '1368px';
+        clone.style.background = '#ffffff';
+        clone.style.padding = '12px 16px';
+        clone.style.margin = '0';
+        clone.style.border = 'none';
+        clone.style.boxShadow = 'none';
+        clone.style.overflow = 'visible';
+        clone.classList.remove('animate-fade-in', 'animate-slide-up');
+
+        clone.querySelectorAll('.overflow-x-auto').forEach(el => {
+          el.style.overflow = 'visible';
+        });
+        clone.querySelectorAll('table').forEach(tbl => {
+          tbl.style.width = '100%';
+          tbl.style.minWidth = '0';
+          tbl.style.tableLayout = 'auto';
+        });
+
+        // Optimize spacing and table cell dimensions so timetable grid + Course Details stay readable on 1 single landscape A3 page
+        const headerEl = clone.querySelector('[data-pdf-header]');
+        if (headerEl) {
+          headerEl.style.marginBottom = '10px';
+          headerEl.style.paddingBottom = '8px';
+        }
+        const coursesEl = clone.querySelector('[data-pdf-courses-page]');
+        if (coursesEl) {
+          coursesEl.style.marginTop = '12px';
+          coursesEl.style.paddingTop = '10px';
+          const courseHeading = coursesEl.querySelector('h3');
+          if (courseHeading) {
+            courseHeading.style.marginBottom = '6px';
+            courseHeading.style.fontSize = '13px';
+          }
+          coursesEl.querySelectorAll('th, td').forEach(cell => {
+            cell.style.padding = '4px 6px';
+            cell.style.fontSize = '10.5px';
+            cell.style.lineHeight = '1.25';
+          });
+        }
+        const gridEl = clone.querySelector('[data-pdf-grid-page]');
+        if (gridEl) {
+          gridEl.querySelectorAll('th, td').forEach(cell => {
+            cell.style.padding = '4px 5px';
+            cell.style.lineHeight = '1.2';
+          });
+        }
+
+        return clone;
+      };
+
+      const pdfDoc = new jsPDF({ unit: 'in', format: 'a3', orientation: 'landscape' });
+      const pageW = pdfDoc.internal.pageSize.getWidth();
+      const pageH = pdfDoc.internal.pageSize.getHeight();
+      const margin = 0.2;
+      const maxW = pageW - margin * 2;
+      const maxH = pageH - margin * 2;
+
+      for (let idx = 0; idx < targets.length; idx++) {
+        const clone = prepareDivisionClone(targets[idx]);
+        stage.innerHTML = '';
+        stage.appendChild(clone);
+
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+        const captureW = Math.max(clone.scrollWidth, clone.offsetWidth, 1368);
+        const captureH = Math.max(clone.scrollHeight, clone.offsetHeight, 300);
+
+        const canvas = await html2canvas(clone, {
+          scale: 2,
+          useCORS: true,
+          backgroundColor: '#ffffff',
+          logging: false,
+          scrollX: 0,
+          scrollY: 0,
+          x: 0,
+          y: 0,
+          width: captureW,
+          height: captureH,
+          windowWidth: Math.max(window.innerWidth, captureW + 64),
+          windowHeight: Math.max(window.innerHeight, captureH + 64)
+        });
+
+        if (idx > 0) {
+          pdfDoc.addPage('a3', 'landscape');
+        }
+
+        const scale = Math.min(maxW / canvas.width, maxH / canvas.height);
+        const drawW = canvas.width * scale;
+        const drawH = canvas.height * scale;
+        const offsetX = margin + (maxW - drawW) / 2;
+        const offsetY = margin + (maxH - drawH) / 2;
+        const imgData = canvas.toDataURL('image/png');
+        pdfDoc.addImage(imgData, 'PNG', offsetX, offsetY, drawW, drawH);
+      }
+
+      pdfDoc.save(filename);
+    } catch (err) {
+      console.error('PDF export failed:', err);
+      alert('Failed to export PDF: ' + (err.message || 'Unknown error'));
+    } finally {
+      if (stage.parentNode) stage.parentNode.removeChild(stage);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
   };
 
   const getAllSessions = () => {
@@ -2221,13 +2362,19 @@ const GenerateTimetable = () => {
        const subDeptLower = (sub.department || '').toLowerCase();
 
        const isPhysEdOrYoga = isPhysicalEducationOrYogaSubject(sub);
-       const isMath = !isPhysEdOrYoga && (subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math'));
-       const isPhysics = !isPhysEdOrYoga && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || subCodeLower.includes('phy') || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
-       const isChemistry = !isPhysEdOrYoga && (subNameLower.includes('chemistry') || subNameLower.includes('chem') || subCodeLower.includes('che') || subDeptLower.includes('chemistry') || subDeptLower.includes('chem'));
-       const isElectrical = !isPhysEdOrYoga && (subNameLower.includes('electrical') || subNameLower.includes('electronics') || subCodeLower.includes('ee1') || subCodeLower.includes('esc142') || subCodeLower.includes('esc243') || subCodeLower.includes('eee') || subCodeLower.includes('ece') || subDeptLower.includes('elect') || subDeptLower.includes('eee'));
+       const isNSS = !isPhysEdOrYoga && (subNameLower.includes('national service scheme') || subCodeLower.includes('unsk') || /\bnss\b/.test(subNameLower));
+       const isMath = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('math') || subNameLower.includes('mats') || subCodeLower.includes('mat') || subCodeLower.includes('mac') || subDeptLower.includes('math'));
+       const isPhysics = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || subCodeLower.includes('phy') || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
+       const isChemistry = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('chemistry') || /\bchem/.test(subNameLower) || /\bche\b/.test(subCodeLower) || /^2\d*che/i.test(subCodeLower) || subDeptLower.includes('chemistry') || /\bchem/.test(subDeptLower));
+       const isElectrical = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('electrical') || subNameLower.includes('electronics') || subCodeLower.includes('ee1') || subCodeLower.includes('esc142') || subCodeLower.includes('esc243') || subCodeLower.includes('eee') || subCodeLower.includes('ece') || subDeptLower.includes('elect') || subDeptLower.includes('eee'));
 
        if (isPhysEdOrYoga) {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('physical education'));
+       } else if (isNSS) {
+         filteredFaculties = faculties.filter(f => {
+           const dept = (f.department || '').toLowerCase();
+           return dept.includes('cse') || dept.includes('computer');
+         });
        } else if (isMath) {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('math'));
        } else if (isPhysics) {
@@ -2236,7 +2383,7 @@ const GenerateTimetable = () => {
            return dept.includes('phys') && !dept.includes('physical');
          });
        } else if (isChemistry) {
-         filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('chem') || (f.department || '').toLowerCase().includes('chemistry'));
+         filteredFaculties = faculties.filter(f => /\bchem/.test((f.department || '').toLowerCase()) || (f.department || '').toLowerCase().includes('chemistry'));
        } else if (isElectrical) {
          filteredFaculties = faculties.filter(f => (f.department || '').toLowerCase().includes('elect') || (f.department || '').toLowerCase().includes('eee'));
        } else {
@@ -2247,6 +2394,14 @@ const GenerateTimetable = () => {
      if (excludeTeacherId) {
        filteredFaculties = filteredFaculties.filter(f => f._id !== excludeTeacherId);
      }
+
+     const seenFacultyNames = new Set();
+     filteredFaculties = filteredFaculties.filter(f => {
+       const normName = (f.name || '').trim().toLowerCase();
+       if (!normName || seenFacultyNames.has(normName)) return false;
+       seenFacultyNames.add(normName);
+       return true;
+     });
          
      return filteredFaculties.map(f => {
         const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
@@ -2271,94 +2426,128 @@ const GenerateTimetable = () => {
      });
   };
 
-  const getLabAssistant2Options = (divName, subjectId, explicitLabAsst1Id = null) => {
+  const getLabAssistantOptions = (roleIndex, divName, subjectId, explicitLabAsst1Id = null, explicitLabAsst2Id = null) => {
     const sub = subjects.find(s => s._id === subjectId);
     if (!sub) return [];
 
     const requiredHours = sub.practicalHours || (isMinorProject1Subject(sub, config.semester, program || 'UG') ? 2 : 0);
 
-    // Get Lab Assistant 1 (theory teacher or manual Lab Assistant 1) to exclude from options
     const theorySub = findCorrespondingTheorySubject(sub, subjects);
-    const labAssistant1Id = (theorySub ? (facultyMapping[divName]?.[theorySub._id]?.theory) : null) || explicitLabAsst1Id || null;
+    const resolvedAsst1Id = (theorySub ? (facultyMapping[divName]?.[theorySub._id]?.theory) : null) || explicitLabAsst1Id || null;
+    const resolvedAsst2Id = (explicitLabAsst2Id !== null && explicitLabAsst2Id !== undefined)
+      ? explicitLabAsst2Id
+      : (facultyMapping[divName]?.[subjectId]?.lab?.[1] || null);
+
+    const selectedId = roleIndex === 1
+      ? ((explicitLabAsst1Id !== null && explicitLabAsst1Id !== undefined)
+          ? explicitLabAsst1Id
+          : (facultyMapping[divName]?.[subjectId]?.lab?.[0] || null))
+      : resolvedAsst2Id;
+
+    const excludeId = roleIndex === 1 ? resolvedAsst2Id : resolvedAsst1Id;
+    const excludeObj = excludeId ? faculties.find(fac => fac._id === excludeId) : null;
+    const excludeNormName = excludeObj ? (excludeObj.name || '').trim().toLowerCase() : null;
 
     const rankingInfo = historicalRankings[subjectId];
     const hasHistorical = rankingInfo && rankingInfo.hasHistoricalRecords && Array.isArray(rankingInfo.rankings) && rankingInfo.rankings.length > 0;
 
-    let candidateList = [];
+    const seenIds = new Set();
+    const seenNames = new Set();
+    const experiencedList = [];
 
+    const isExcludedAssistant = (f) => {
+      if (!f) return true;
+      if (excludeId && f._id === excludeId) return true;
+      const normName = (f.name || '').trim().toLowerCase();
+      return Boolean(excludeNormName && normName === excludeNormName);
+    };
+
+    const buildOption = (f, hasExperience, count = 0) => {
+      const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
+      const max = getFacultyMaxWorkload(f._id);
+      const isCurrentlySelected = selectedId === f._id;
+      const isFull = !isCurrentlySelected && (totalUsed + requiredHours > max);
+      const expSuffix = hasExperience ? ' (Has Experience)' : '';
+      const fullSuffix = isFull && !isCurrentlySelected ? ' - NO HOURS LEFT' : '';
+      return {
+        value: f._id,
+        label: `${f.name}${expSuffix} (${totalUsed}/${max} hrs)${fullSuffix}`,
+        name: f.name,
+        usedHours: totalUsed,
+        maxHours: max,
+        hasExperience,
+        isFull: isFull && !isCurrentlySelected,
+        isDisabled: isFull && !isCurrentlySelected,
+        count
+      };
+    };
+
+    // 1. Display teachers with experience in this exact subject first
     if (hasHistorical) {
-      // Historical experience ranking
-      candidateList = rankingInfo.rankings
-        .filter(r => r.teacherId !== labAssistant1Id) // Cannot be Lab Assistant 1
-        .map(r => {
+      rankingInfo.rankings
+        .filter(r => r.hasHistoricalRecord !== false && (r.allotmentCount || 0) > 0)
+        .forEach(r => {
           const f = faculties.find(fac => fac._id === r.teacherId);
-          if (!f) return null;
-
-          const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
-          const max = getFacultyMaxWorkload(f._id);
-
-          const isCurrentlySelected = facultyMapping[divName]?.[subjectId]?.lab?.[1] === f._id;
-          const isFull = !isCurrentlySelected && (totalUsed + requiredHours > max);
-
-          const countStr = `${r.allotmentCount} allotment${r.allotmentCount === 1 ? '' : 's'}`;
-          const label = `${f.name} – ${countStr} (${totalUsed}/${max} hrs)${isFull && !isCurrentlySelected ? ' - NO HOURS LEFT' : ''}`;
-
-          return {
-            value: f._id,
-            label,
-            isDisabled: isFull && !isCurrentlySelected,
-            count: r.allotmentCount
-          };
-        })
-        .filter(Boolean);
+          if (!f || isExcludedAssistant(f)) return;
+          const normName = (f.name || '').trim().toLowerCase();
+          if (seenIds.has(f._id) || seenNames.has(normName)) return;
+          seenIds.add(f._id);
+          seenNames.add(normName);
+          experiencedList.push(buildOption(f, true, r.allotmentCount));
+        });
     }
 
-    // Fallback: if no historical records or candidate list is empty
-    if (candidateList.length === 0) {
-      let filteredFaculties = faculties.filter(f => f._id !== labAssistant1Id);
-      
-      const subNameLower = (sub.subjectName || '').toLowerCase();
-      const subDeptLower = (sub.department || '').toLowerCase();
-      const isPhysEdOrYoga = isPhysicalEducationOrYogaSubject(sub);
-      const isMath = !isPhysEdOrYoga && (subNameLower.includes('math') || subDeptLower.includes('math'));
-      const isPhysics = !isPhysEdOrYoga && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
-      const isChemistry = !isPhysEdOrYoga && (subNameLower.includes('chem') || subDeptLower.includes('chem'));
-      const isElectrical = !isPhysEdOrYoga && (subNameLower.includes('elect') || subDeptLower.includes('eee'));
+    // 2. Display all remaining eligible teachers after them without any experience label (deduplicated)
+    let eligibleFaculties = faculties.filter(f => !isExcludedAssistant(f));
+    const subNameLower = (sub.subjectName || '').toLowerCase();
+    const subCodeLower = (sub.subjectCode || '').toLowerCase();
+    const subDeptLower = (sub.department || '').toLowerCase();
+    const isPhysEdOrYoga = isPhysicalEducationOrYogaSubject(sub);
+    const isNSS = !isPhysEdOrYoga && (subNameLower.includes('national service scheme') || subCodeLower.includes('unsk') || /\bnss\b/.test(subNameLower));
+    const isMath = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('math') || subDeptLower.includes('math'));
+    const isPhysics = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('physics') || (/\bphys/.test(subNameLower) && !subNameLower.includes('physical')) || ((subDeptLower.includes('physics') || subDeptLower.includes('phys')) && !subDeptLower.includes('physical')));
+    const isChemistry = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('chemistry') || /\bchem/.test(subNameLower) || /\bche\b/.test(subCodeLower) || /^2\d*che/i.test(subCodeLower) || subDeptLower.includes('chemistry') || /\bchem/.test(subDeptLower));
+    const isElectrical = !isPhysEdOrYoga && !isNSS && (subNameLower.includes('elect') || subDeptLower.includes('eee'));
 
-      if (isPhysEdOrYoga) {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('physical education'));
-      } else if (isMath) {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('math'));
-      } else if (isPhysics) {
-        filteredFaculties = filteredFaculties.filter(f => {
-          const dept = (f.department || '').toLowerCase();
-          return dept.includes('phys') && !dept.includes('physical');
-        });
-      } else if (isChemistry) {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('chem'));
-      } else if (isElectrical) {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('elect'));
-      } else {
-        filteredFaculties = filteredFaculties.filter(f => (f.department || '').toLowerCase().includes('cse') || (f.department || '').toLowerCase().includes('computer'));
-      }
-
-      candidateList = filteredFaculties.map(f => {
-        const totalUsed = getEffectiveUsedHoursForTeacher(f, config.semester, false);
-        const max = getFacultyMaxWorkload(f._id);
-
-        const isCurrentlySelected = facultyMapping[divName]?.[subjectId]?.lab?.[1] === f._id;
-        const isFull = !isCurrentlySelected && (totalUsed + requiredHours > max);
-
-        return {
-          value: f._id,
-          label: `${f.name} (${totalUsed}/${max} hrs)${isFull && !isCurrentlySelected ? ' - NO HOURS LEFT' : ''}`,
-          isDisabled: isFull && !isCurrentlySelected,
-          count: 0
-        };
+    if (isPhysEdOrYoga) {
+      eligibleFaculties = eligibleFaculties.filter(f => (f.department || '').toLowerCase().includes('physical education'));
+    } else if (isNSS) {
+      eligibleFaculties = eligibleFaculties.filter(f => {
+        const dept = (f.department || '').toLowerCase();
+        return dept.includes('cse') || dept.includes('computer');
+      });
+    } else if (isMath) {
+      eligibleFaculties = eligibleFaculties.filter(f => (f.department || '').toLowerCase().includes('math'));
+    } else if (isPhysics) {
+      eligibleFaculties = eligibleFaculties.filter(f => {
+        const dept = (f.department || '').toLowerCase();
+        return dept.includes('phys') && !dept.includes('physical');
+      });
+    } else if (isChemistry) {
+      eligibleFaculties = eligibleFaculties.filter(f => /\bchem/.test((f.department || '').toLowerCase()) || (f.department || '').toLowerCase().includes('chemistry'));
+    } else if (isElectrical) {
+      eligibleFaculties = eligibleFaculties.filter(f => (f.department || '').toLowerCase().includes('elect'));
+    } else {
+      eligibleFaculties = eligibleFaculties.filter(f => {
+        const dept = (f.department || '').toLowerCase();
+        return dept.includes('cse') || dept.includes('computer') || dept.includes('other');
       });
     }
 
-    return candidateList;
+    if (eligibleFaculties.length === 0 && !isPhysEdOrYoga) {
+      eligibleFaculties = faculties.filter(f => !isExcludedAssistant(f));
+    }
+
+    const remainingList = [];
+    eligibleFaculties.forEach(f => {
+      const normName = (f.name || '').trim().toLowerCase();
+      if (seenIds.has(f._id) || seenNames.has(normName)) return;
+      seenIds.add(f._id);
+      seenNames.add(normName);
+      remainingList.push(buildOption(f, false, 0));
+    });
+
+    return [...experiencedList, ...remainingList];
   };
 
   // Removed duplicate functions handleFixedTimingChange and addFixedTiming
@@ -2468,6 +2657,185 @@ const GenerateTimetable = () => {
         </div>
       )}
 
+      {/* Lab Assistant Selection Modal (supports both Lab Assistant 1 & Lab Assistant 2) */}
+      {labAsstModal && (() => {
+        const isAsst1 = labAsstModal.roleIndex === 1;
+        const currentSelectedId = isAsst1 ? labAsstModal.labAsst1Id : labAsstModal.labAsst2Id;
+        const modalOptions = getLabAssistantOptions(
+          labAsstModal.roleIndex,
+          labAsstModal.divName,
+          labAsstModal.subjectId,
+          labAsstModal.labAsst1Id,
+          labAsstModal.labAsst2Id
+        );
+        const searchTerm = labAsstSearch.trim().toLowerCase();
+        const filteredOptions = searchTerm
+          ? modalOptions.filter(o => (o.name || o.label || '').toLowerCase().includes(searchTerm))
+          : modalOptions;
+
+        return (
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 animate-fade-in"
+            onClick={() => setLabAsstModal(null)}
+          >
+            <div
+              className="bg-white rounded-2xl shadow-2xl border border-gray-200 max-w-lg w-full max-h-[82vh] flex flex-col overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 border-b border-gray-100 bg-gradient-to-r from-purple-50 to-indigo-50 flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                      {labAsstModal.divName} • {labAsstModal.batchName}
+                    </span>
+                    {labAsstModal.subjectCode && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
+                        {labAsstModal.subjectCode}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="text-base font-extrabold text-gray-900 mt-1.5">
+                    Select Lab Assistant {labAsstModal.roleIndex}
+                  </h3>
+                  <p className="text-xs text-gray-600 font-medium">{labAsstModal.subjectName}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLabAsstModal(null)}
+                  className="text-gray-400 hover:text-gray-700 p-1.5 rounded-lg hover:bg-white/80 font-bold text-sm transition-colors cursor-pointer"
+                  aria-label="Close modal"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="px-5 py-3 border-b border-gray-100 bg-gray-50/70">
+                <input
+                  type="text"
+                  autoFocus
+                  value={labAsstSearch}
+                  onChange={e => setLabAsstSearch(e.target.value)}
+                  placeholder="Search teacher by name..."
+                  className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm text-gray-800 outline-none focus:ring-2 focus:ring-purple-500 focus:border-purple-400"
+                />
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                {filteredOptions.length === 0 ? (
+                  <div className="py-8 text-center text-sm text-gray-400">
+                    No matching teachers found.
+                  </div>
+                ) : (
+                  filteredOptions.map(opt => {
+                    const isSelected = opt.value === currentSelectedId;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={opt.isDisabled}
+                        onClick={() => {
+                          const assistants = [...(labAsstModal.currentAssistants || ['', ''])];
+                          if (isAsst1) {
+                            assistants[0] = opt.value;
+                            if (assistants[1] === opt.value) assistants[1] = '';
+                          } else {
+                            assistants[1] = opt.value;
+                            if (assistants[0] === opt.value) assistants[0] = '';
+                          }
+                          handleFixedTimingChange(
+                            labAsstModal.divName,
+                            labAsstModal.subjectId,
+                            labAsstModal.slotIndex,
+                            'labAssistants',
+                            assistants,
+                            labAsstModal.targetBatchKey
+                          );
+                          setLabAsstModal(null);
+                        }}
+                        className={`w-full px-4 py-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-all ${
+                          opt.isDisabled
+                            ? 'bg-gray-50 border-gray-200 opacity-55 cursor-not-allowed'
+                            : isSelected
+                              ? 'bg-purple-50 border-purple-500 ring-2 ring-purple-200 cursor-pointer'
+                              : 'bg-white border-gray-200 hover:border-purple-400 hover:bg-purple-50/40 cursor-pointer'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-gray-900">
+                              {opt.name}
+                            </span>
+                            {opt.hasExperience && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
+                                (Has Experience)
+                              </span>
+                            )}
+                            {isSelected && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                Selected
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={`text-xs font-bold px-2.5 py-1 rounded-lg border ${
+                            opt.isFull
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : 'bg-gray-50 text-gray-600 border-gray-200'
+                          }`}>
+                            {opt.usedHours}/{opt.maxHours} hrs
+                          </span>
+                          {opt.isFull && (
+                            <span className="text-[10px] font-extrabold text-red-600 uppercase">
+                              No Hours
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="px-5 py-3 border-t border-gray-100 bg-gray-50 flex items-center justify-between gap-3">
+                {currentSelectedId ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const assistants = [...(labAsstModal.currentAssistants || ['', ''])];
+                      assistants[labAsstModal.roleIndex - 1] = '';
+                      handleFixedTimingChange(
+                        labAsstModal.divName,
+                        labAsstModal.subjectId,
+                        labAsstModal.slotIndex,
+                        'labAssistants',
+                        assistants,
+                        labAsstModal.targetBatchKey
+                      );
+                      setLabAsstModal(null);
+                    }}
+                    className="px-3.5 py-2 text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors cursor-pointer"
+                  >
+                    Clear Selection
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-gray-400 font-medium">
+                    Experienced faculty for this subject are listed first.
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLabAsstModal(null)}
+                  className="px-4 py-2 text-xs font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 rounded-lg transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Header */}
       <div className="flex items-center justify-between bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
         <div>
@@ -2478,13 +2846,17 @@ const GenerateTimetable = () => {
         </div>
         <button 
           onClick={handleGenerate}
-          disabled={loading || subjects.length === 0}
+          disabled={loading || !program || !cycle || subjects.length === 0}
           className={`flex items-center px-8 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-xl shadow-lg hover:shadow-indigo-300 transition-all font-bold ${
-            loading ? 'opacity-70 cursor-not-allowed' : 'hover:-translate-y-1'
+            loading || !program || !cycle || subjects.length === 0 ? 'opacity-70 cursor-not-allowed' : 'hover:-translate-y-1'
           }`}
         >
           {loading ? (
             <><FiRefreshCw className="mr-2 animate-spin" /> Generating...</>
+          ) : !program ? (
+            <><FiZap className="mr-2" /> Select Program &amp; Cycle</>
+          ) : !cycle ? (
+            <><FiZap className="mr-2" /> Select Academic Cycle</>
           ) : (
             <><FiZap className="mr-2" /> {
               genMode === 'priority' 
@@ -2591,6 +2963,8 @@ const GenerateTimetable = () => {
               </div>
 
               {/* 2. Generation Phase Selector */}
+              {program && cycle ? (
+                <>
               <div className="bg-gray-50 p-3.5 rounded-xl border border-gray-200 space-y-2">
                 <label className="block text-[11px] font-black text-gray-700 uppercase tracking-wider">
                   2. Generation Phase
@@ -2846,10 +3220,22 @@ const GenerateTimetable = () => {
                   </div>
                 )}
             </div>
-          </div>
+                </>
+              ) : (
+                <div className="p-3.5 bg-amber-50/70 rounded-xl border border-amber-200/80 text-center">
+                  <p className="text-[11px] text-amber-800 font-semibold">
+                    {program
+                      ? 'Please select Odd Semester or Even Semester above before proceeding to semester selection or generation.'
+                      : 'Please select UG or PG above, then choose Odd or Even Semester.'}
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Subjects Summary */}
+          {program && cycle && (
+          <>
           <div className="bg-gradient-to-br from-indigo-50 to-purple-50 p-5 rounded-2xl shadow-sm border border-indigo-100">
             <h3 className="text-sm font-bold text-indigo-800 uppercase mb-3 flex items-center">
               <FiBookOpen className="mr-2" /> Semester Overview
@@ -3193,6 +3579,8 @@ const GenerateTimetable = () => {
               })}
             </div>
           </div>
+          </>
+          )}
         </div>
 
         {/* Middle/Right Col: Faculty Mapping & Results */}
@@ -3312,9 +3700,18 @@ const GenerateTimetable = () => {
                   const roomCap = divInfo.roomCapacity || division.roomCapacity;
 
                   return (
-                    <div key={divId} id="timetable-preview" className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 overflow-x-auto mb-8 last:mb-0">
+                  <div key={divId} id="timetable-preview" data-pdf-division={divId} className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 overflow-x-auto mb-8 last:mb-0 print:overflow-visible print:border-none print:shadow-none print:p-0 pdf-single-page">
+                      {(() => {
+                        const divHas1230 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["12:30"] && dayObj["12:30"].type !== "busy");
+                        const divHas0800 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["08:00"] && dayObj["08:00"].type !== "busy");
+                        const effectiveDivStartTime = division.collegeStartTime || allStartTimes[previewSemester] || (previewSemester === parseInt(config.semester) ? startTime : getDefaultStartTime(previewSemester));
+                        const is8amStart = effectiveDivStartTime === '08:00' || divHas0800;
+
+                        return (
+                          <>
+                    <div data-pdf-grid-page="true" className="pdf-grid-section">
                       {/* Timetable Header with Division & Student Count in the Left Corner */}
-                      <div className="mb-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-200/90 pb-4">
+                      <div data-pdf-header="true" className="mb-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-200/90 pb-4 print:mb-2 print:pb-2">
                         {/* LEFT CORNER: Division Name, Student Count & Allocated Room */}
                         <div className="flex items-center gap-3">
                           <div className="bg-gradient-to-br from-indigo-700 via-indigo-800 to-indigo-950 text-white px-4 py-2.5 rounded-xl shadow-xs text-center min-w-[100px] border border-indigo-900">
@@ -3357,15 +3754,7 @@ const GenerateTimetable = () => {
                         </div>
                       </div>
 
-                      {(() => {
-                        const divHas1230 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["12:30"] && dayObj["12:30"].type !== "busy");
-                        const divHas0800 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["08:00"] && dayObj["08:00"].type !== "busy");
-                        const effectiveDivStartTime = division.collegeStartTime || allStartTimes[previewSemester] || (previewSemester === parseInt(config.semester) ? startTime : getDefaultStartTime(previewSemester));
-                        const is8amStart = effectiveDivStartTime === '08:00' || divHas0800;
-
-                        return (
-                          <>
-                            <table className="w-full text-left border-collapse min-w-[800px] text-xs">
+                            <table className="w-full text-left border-collapse min-w-[800px] text-xs timetable-grid-table print:min-w-0">
                               <thead>
                                 <tr>
                                   <th className="border border-gray-400 p-2 bg-indigo-50/80 font-bold text-gray-700 text-center w-28">
@@ -3496,12 +3885,13 @@ const GenerateTimetable = () => {
                                 </tr>
                               );
                             })}
-                          </tbody>
-                        </table>
+                              </tbody>
+                            </table>
+                    </div>
 
-                        {/* Faculty-Course-Credit Table */}
-                        <div className="mt-8 border-t border-gray-200 pt-6">
-                          <h3 className="text-base font-black text-gray-800 mb-3 text-center">Faculty - Course - Credit Mapping (Sem {previewSemester})</h3>
+                        {/* Faculty-Course-Credit Table (Same Page below Timetable) */}
+                        <div data-pdf-courses-page="true" className="mt-8 border-t border-gray-200 pt-6 pdf-courses-section print:mt-3 print:pt-2">
+                          <h3 className="text-base font-black text-gray-800 mb-3 text-center print:text-xs print:mb-1.5">Faculty - Course - Credit Mapping (Sem {previewSemester})</h3>
                           <table className="w-full text-left border-collapse text-xs">
                             <thead>
                               <tr className="bg-gray-50 font-bold text-gray-700">
@@ -3697,6 +4087,20 @@ const GenerateTimetable = () => {
 
 
              </div>
+          ) : (!program || !cycle) ? (
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-12 text-center space-y-3">
+              <div className="w-16 h-16 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto">
+                <FiSettings size={28} />
+              </div>
+              <h3 className="text-lg font-extrabold text-gray-800">
+                {!program ? 'Select Program Level (UG or PG)' : `Select ${program} Academic Cycle`}
+              </h3>
+              <p className="text-xs text-gray-500 max-w-md mx-auto leading-relaxed">
+                {!program
+                  ? 'Choose UG or PG in Setup & Cycle Control on the left to view Odd and Even academic cycles.'
+                  : 'Manually select Odd Semester or Even Semester on the left before configuring semesters, mapping faculty, or generating timetables.'}
+              </p>
+            </div>
           ) : (
             <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
               <div className="p-6 border-b border-gray-100 bg-gray-50/50 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -3765,29 +4169,6 @@ const GenerateTimetable = () => {
                         </span>
                       )}
                     </button>
-                  </div>
-                </div>
-                {/* Number of Batches (semester-level) */}
-                <div className="flex items-center gap-2 bg-white px-3.5 py-2 rounded-xl border border-gray-200 shadow-2xs">
-                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-gray-700">
-                    <span>🧪</span>
-                    <span>No. of Batches:</span>
-                  </div>
-                  <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg border border-gray-200">
-                    {[1,2,3,4].map(n => (
-                      <button
-                        key={n}
-                        type="button"
-                        onClick={() => handleSemBatchCountChange(n)}
-                        className={`py-1.5 px-3 rounded-md text-xs font-extrabold transition-all ${
-                          semBatchCount === n
-                            ? 'bg-indigo-600 text-white shadow-xs'
-                            : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
-                        }`}
-                      >
-                        {n}
-                      </button>
-                    ))}
                   </div>
                 </div>
               </div>
@@ -4067,76 +4448,100 @@ const GenerateTimetable = () => {
                                           {labClashMsg}
                                         </span>
                                       )}
-                                      {(batchName !== 'Full Class' || isManualLabAssistant1Subject(sub)) && (
+                                      {(batchName !== 'Full Class' || isManualLabAssistant1Subject(sub)) && (() => {
+                                        const renderAssistantTrigger = (roleIndex, badgeText) => {
+                                          const selectedAsst1Id = batchTiming.labAssistants?.[0] || '';
+                                          const selectedAsst2Id = batchTiming.labAssistants?.[1] || '';
+                                          const selectedId = roleIndex === 1 ? selectedAsst1Id : selectedAsst2Id;
+                                          const asstOptions = getLabAssistantOptions(
+                                            roleIndex,
+                                            div.name,
+                                            sub._id,
+                                            selectedAsst1Id || null,
+                                            selectedAsst2Id || null
+                                          );
+                                          const selectedOpt = asstOptions.find(o => o.value === selectedId) || null;
+                                          const selectedFac = selectedId ? faculties.find(f => f._id === selectedId) : null;
+                                          const displayName = selectedOpt?.name || selectedFac?.name || '';
+                                          return (
+                                            <div className="block text-[9px] font-semibold text-gray-500">
+                                              <div className="flex items-center gap-1">
+                                                <span>Lab Assistant {roleIndex}</span>
+                                                <span className="text-[8px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">{badgeText}</span>
+                                              </div>
+                                              <div className="mt-0.5 flex items-center gap-1">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setLabAsstSearch('');
+                                                    setLabAsstModal({
+                                                      roleIndex,
+                                                      divName: div.name,
+                                                      subjectId: sub._id,
+                                                      subjectCode: sub.subjectCode,
+                                                      subjectName: sub.subjectName,
+                                                      batchName: pairInfo ? pairInfo.pairLabel : batchName,
+                                                      targetBatchKey: batchName,
+                                                      slotIndex,
+                                                      labAsst1Id: selectedAsst1Id || null,
+                                                      labAsst2Id: selectedAsst2Id || null,
+                                                      currentAssistants: [...(batchTiming.labAssistants || ['', ''])]
+                                                    });
+                                                  }}
+                                                  className={`flex-1 min-w-0 min-h-[28px] px-2 py-1 rounded border text-left text-[10px] flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                                                    displayName
+                                                      ? 'bg-purple-50/50 border-purple-300 text-gray-800 hover:bg-purple-50 font-semibold'
+                                                      : 'bg-white border-gray-300 text-gray-400 hover:border-purple-400 hover:text-gray-600 font-medium'
+                                                  }`}
+                                                  title={displayName ? `${displayName}${selectedOpt?.hasExperience ? ' (Has Experience)' : ''}` : `Click to select Lab Assistant ${roleIndex}`}
+                                                >
+                                                  <span className="truncate">
+                                                    {displayName || `Select Asst ${roleIndex}...`}
+                                                  </span>
+                                                  <span className="text-[9px] text-purple-600 font-bold shrink-0">Choose</span>
+                                                </button>
+                                                {selectedId && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      const assistants = [...(batchTiming.labAssistants || ['', ''])];
+                                                      assistants[roleIndex - 1] = '';
+                                                      handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
+                                                    }}
+                                                    className="min-h-[28px] px-1.5 bg-gray-100 hover:bg-red-50 text-gray-500 hover:text-red-600 border border-gray-200 hover:border-red-200 rounded text-[10px] font-bold transition-colors cursor-pointer"
+                                                    title={`Clear Lab Assistant ${roleIndex}`}
+                                                  >
+                                                    ✕
+                                                  </button>
+                                                )}
+                                              </div>
+                                            </div>
+                                          );
+                                        };
+
+                                        return (
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
-                                          {/* Lab Assistant 1 - manual dropdown for standalone labs/projects, auto from theory faculty otherwise */}
-                                          <label className="block text-[9px] font-semibold text-gray-500">
-                                            Lab Assistant 1
-                                            {isManualLabAssistant1Subject(sub) ? (
-                                              <>
-                                                <span className="ml-1 text-[8px] bg-indigo-50 text-indigo-700 px-1 rounded border border-indigo-200 font-semibold">Manual</span>
-                                                {(() => {
-                                                  const selectedAsst1Id = batchTiming.labAssistants?.[0] || '';
-                                                  const selectedAsst2Id = batchTiming.labAssistants?.[1] || '';
-                                                  const asst1Options = getFacultyOptionsForSubject(div.name, sub._id, 'lab', 0, selectedAsst1Id, selectedAsst2Id);
-                                                  return (
-                                                    <Select
-                                                      options={asst1Options}
-                                                      value={asst1Options.find(o => o.value === selectedAsst1Id) || null}
-                                                      onChange={selected => {
-                                                        const assistants = [...(batchTiming.labAssistants || ['', ''])];
-                                                        assistants[0] = selected ? selected.value : '';
-                                                        if (assistants[0] && assistants[1] === assistants[0]) {
-                                                          assistants[1] = '';
-                                                        }
-                                                        handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
-                                                      }}
-                                                      placeholder="Asst 1 (Select)..."
-                                                      isSearchable
-                                                      isClearable
-                                                      className="text-[10px] mt-0.5"
-                                                      menuPortalTarget={document.body}
-                                                      styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }), control: base => ({ ...base, minHeight: 28, fontSize: 10 }) }}
-                                                    />
-                                                  );
-                                                })()}
-                                              </>
-                                            ) : (
-                                              <>
-                                                <span className="ml-1 text-[8px] bg-blue-50 text-blue-600 px-1 rounded border border-blue-200 font-semibold">Auto</span>
-                                                {(() => {
-                                                  const theorySub2 = findCorrespondingTheorySubject(sub, subjects);
-                                                  const theoryId2 = theorySub2 ? facultyMapping[div.name]?.[theorySub2._id]?.theory : facultyMapping[div.name]?.[sub._id]?.theory;
-                                                  const theoryT2 = faculties.find(f => f._id === theoryId2);
-                                                  return (
-                                                    <div className="mt-0.5 w-full px-2 py-1 bg-blue-50 border border-blue-200 rounded text-[10px] font-semibold text-blue-900 min-h-[28px] flex items-center">
-                                                      {theoryT2 ? theoryT2.name : <span className="text-gray-400 italic font-normal">Theory not assigned</span>}
-                                                    </div>
-                                                  );
-                                                })()}
-                                              </>
-                                            )}
-                                          </label>
-                                          {/* Lab Assistant 2 - ranked dropdown from allotment history */}
-                                          <label className="block text-[9px] font-semibold text-gray-500">
-                                            Lab Assistant 2
-                                            <span className="ml-1 text-[8px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">Ranked</span>
-                                            <Select
-                                              options={getLabAssistant2Options(div.name, sub._id, batchTiming.labAssistants?.[0] || null)}
-                                              value={getLabAssistant2Options(div.name, sub._id, batchTiming.labAssistants?.[0] || null).find(o => o.value === (batchTiming.labAssistants?.[1] || '')) || null}
-                                              onChange={selected => {
-                                                const assistants = [...(batchTiming.labAssistants || ['', ''])];
-                                                assistants[1] = selected ? selected.value : '';
-                                                handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
-                                              }}
-                                              placeholder="Asst 2 (Ranked)..."
-                                              isSearchable
-                                              isClearable
-                                              className="text-[10px] mt-0.5"
-                                              menuPortalTarget={document.body}
-                                              styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }), control: base => ({ ...base, minHeight: 28, fontSize: 10 }) }}
-                                            />
-                                          </label>
+                                          {/* Lab Assistant 1 - same modal selector for standalone labs/projects, auto from theory faculty otherwise */}
+                                          {isManualLabAssistant1Subject(sub) ? (
+                                            renderAssistantTrigger(1, 'Manual')
+                                          ) : (
+                                            <label className="block text-[9px] font-semibold text-gray-500">
+                                              Lab Assistant 1
+                                              <span className="ml-1 text-[8px] bg-blue-50 text-blue-600 px-1 rounded border border-blue-200 font-semibold">Auto</span>
+                                              {(() => {
+                                                const theorySub2 = findCorrespondingTheorySubject(sub, subjects);
+                                                const theoryId2 = theorySub2 ? facultyMapping[div.name]?.[theorySub2._id]?.theory : facultyMapping[div.name]?.[sub._id]?.theory;
+                                                const theoryT2 = faculties.find(f => f._id === theoryId2);
+                                                return (
+                                                  <div className="mt-0.5 w-full px-2 py-1 bg-blue-50 border border-blue-200 rounded text-[10px] font-semibold text-blue-900 min-h-[28px] flex items-center">
+                                                    {theoryT2 ? theoryT2.name : <span className="text-gray-400 italic font-normal">Theory not assigned</span>}
+                                                  </div>
+                                                );
+                                              })()}
+                                            </label>
+                                          )}
+                                          {/* Lab Assistant 2 - clean modal selector preserving experience-based ordering */}
+                                          {renderAssistantTrigger(2, 'Ranked')}
                                           {entryMode === 'static' ? (
                                             <label className="block text-[9px] font-semibold text-gray-500">
                                               Lab Room
@@ -4164,7 +4569,8 @@ const GenerateTimetable = () => {
                                             </div>
                                           )}
                                         </div>
-                                      )}
+                                        );
+                                      })()}
                                     </div>
                                   );
                                 };
@@ -4210,24 +4616,44 @@ const GenerateTimetable = () => {
                                       </>
                                     ) : (
                                       <>
-                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
-                                          <label className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
-                                            <FiClock className="text-indigo-600" /> {entryMode === 'static' ? `Day & Time Slots (${totalSlots} slot${totalSlots > 1 ? 's' : ''} • ${sub.credits || totalSlots} Credit${totalSlots > 1 ? 's' : ''})` : (isPairwiseSem56 ? 'Pairwise 3-Batch Lab Scheduling & Assistants' : 'Lab Configuration & Assistants')}
-                                          </label>
-                                          <span className="text-[10px] text-gray-500 font-medium">
-                                            {entryMode === 'static'
-                                              ? '• Fixed timings for Static Entry'
-                                              : (isPairwiseSem56
-                                                  ? `• ${pairwiseCombos.map(c => `Slot ${c.slotNum}: ${c.pairLabel}`).join(' • ')}`
-                                                  : '• Automatic Day & Time Scheduling Active (1 Theory Credit = 1 Hour Slot)')}
-                                          </span>
-                                        </div>
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                                          {showTheorySlots && Array.from({ length: numTheorySessions }).map((_, i) => renderTheorySlotCard(i))}
-                                          {showLabSlot && (isPairwiseSem56
-                                            ? pairwiseCombos.map((pairInfo, batchIndex) => renderLabBatchCard(pairInfo.batch, batchIndex, 0, pairInfo))
-                                            : labBatchNames.map((batchName, batchIndex) => renderLabBatchCard(batchName, batchIndex, 0)))}
-                                        </div>
+                                        {showTheorySlots && (
+                                          <div>
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                                              <label className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                <FiClock className="text-indigo-600" /> {entryMode === 'static' ? `Theory Slots (${numTheorySessions} slot${numTheorySessions > 1 ? 's' : ''})` : `Day & Time Slots (${totalSlots} slot${totalSlots > 1 ? 's' : ''} • ${sub.credits || totalSlots} Credit${totalSlots > 1 ? 's' : ''})`}
+                                              </label>
+                                              <span className="text-[10px] text-gray-500 font-medium">
+                                                {entryMode === 'static'
+                                                  ? `• L:${sub.lectureHours || 0} T:${sub.tutorialHours || 0} P:${sub.practicalHours || 0} (Cr:${sub.credits || 0}) • Fixed timings for Static Entry`
+                                                  : '• Automatic Day & Time Scheduling Active (1 Theory Credit = 1 Hour Slot)'}
+                                              </span>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-start">
+                                              {Array.from({ length: numTheorySessions }).map((_, i) => renderTheorySlotCard(i))}
+                                            </div>
+                                          </div>
+                                        )}
+                                        {showLabSlot && (
+                                          <div className={showTheorySlots ? 'mt-3 pt-3 border-t border-purple-200/70' : ''}>
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                                              <label className="text-[11px] font-extrabold text-purple-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                <FiClock className="text-purple-600" /> {entryMode === 'static' ? 'Lab Slots & Assistants' : (isPairwiseSem56 ? 'Pairwise 3-Batch Lab Scheduling & Assistants' : 'Lab Configuration & Assistants')}
+                                              </label>
+                                              <span className="text-[10px] text-gray-500 font-medium">
+                                                {entryMode === 'static'
+                                                  ? `• P:${sub.practicalHours || 0} • Fixed timings for Static Entry`
+                                                  : (isPairwiseSem56
+                                                      ? `• ${pairwiseCombos.map(c => `Slot ${c.slotNum}: ${c.pairLabel}`).join(' • ')}`
+                                                      : '• Automatic Day & Time Scheduling Active')}
+                                              </span>
+                                            </div>
+                                            <div className={`grid grid-cols-1 ${hasBatchDetails ? 'md:grid-cols-2 gap-3' : 'sm:grid-cols-2 lg:grid-cols-3 gap-2.5'} items-start`}>
+                                              {isPairwiseSem56
+                                                ? pairwiseCombos.map((pairInfo, batchIndex) => renderLabBatchCard(pairInfo.batch, batchIndex, 0, pairInfo))
+                                                : labBatchNames.map((batchName, batchIndex) => renderLabBatchCard(batchName, batchIndex, 0))}
+                                            </div>
+                                          </div>
+                                        )}
                                       </>
                                     )}
                                   </div>
