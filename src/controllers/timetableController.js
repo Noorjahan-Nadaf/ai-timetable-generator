@@ -46,7 +46,9 @@ exports.validateTimetable = async (req, res) => {
     if (timetableId || semester || Array.isArray(otherTimetables)) {
       let refTimetable = null;
       if (timetableId) {
-        refTimetable = await Timetable.findById(timetableId).populate('division', 'divisionName semester program');
+        refTimetable = await Timetable.findById(timetableId)
+          .populate('division', 'divisionName semester program')
+          .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType subjectCategory department semester');
       }
       const targetSem = semester || refTimetable?.semester || 1;
       const targetProg = program || refTimetable?.program || refTimetable?.division?.program || 'UG';
@@ -60,7 +62,7 @@ exports.validateTimetable = async (req, res) => {
         const query = timetableId ? { _id: { $ne: timetableId } } : {};
         dbOthers = await Timetable.find(query)
           .populate('division', 'divisionName semester program')
-          .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType')
+          .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType subjectCategory')
           .populate('generatedSchedule.faculty', 'name')
           .populate('generatedSchedule.room', 'roomNumber')
           .populate('generatedSchedule.labRoom', 'labName roomNumber')
@@ -77,6 +79,7 @@ exports.validateTimetable = async (req, res) => {
         currentTimetableId: timetableId,
         currentDivisionName: divName,
         otherTimetables: dbOthers,
+        existingSchedule: refTimetable?.generatedSchedule || null,
       });
 
       return res.status(200).json({
@@ -735,15 +738,24 @@ exports.generateTimetableML = async (req, res) => {
               ? processedFixedTimings[divName][subId]
               : [];
             const manualAsst1Ids = [];
+            const manualExtraAsstIds = [];
             divSubFixed.forEach(sl => {
-              const a1 = sl && Array.isArray(sl.labAssistants) && sl.labAssistants[0]
-                ? sl.labAssistants[0].toString()
-                : '';
+              const slAssts = Array.isArray(sl?.labAssistants) ? sl.labAssistants : [];
+              const a1 = slAssts[0] ? slAssts[0].toString() : '';
               if (a1) {
                 manualAsst1Ids.push(a1);
                 pendingHours[a1] = (pendingHours[a1] || 0) + 2;
               }
+              slAssts.slice(1).forEach(extraAsst => {
+                const eid = extraAsst ? extraAsst.toString() : '';
+                if (eid) {
+                  manualExtraAsstIds.push(eid);
+                  usedAssistantsPerSubject[subId].add(eid);
+                  pendingHours[eid] = (pendingHours[eid] || 0) + 2;
+                }
+              });
             });
+            const explicitSingleAssistantOnly = divSubFixed.length > 0 && divSubFixed.every(sl => Number(sl?.labAssistantCount) === 1);
             const manualAsst1Set = new Set(manualAsst1Ids);
             let labAsst1 = theoryTeacherId || (Array.isArray(existingEntry.lab) && existingEntry.lab[0] ? existingEntry.lab[0].toString() : null) || (manualAsst1Ids.length === 1 ? manualAsst1Ids[0] : null);
             if (labAsst1 && !manualAsst1Set.has(labAsst1.toString())) {
@@ -754,9 +766,9 @@ exports.generateTimetableML = async (req, res) => {
               ...manualAsst1Set
             ]);
 
-            // 3. Select Lab Assistant 2 from Import Allotment Records
-            let labAsst2 = Array.isArray(existingEntry.lab) && existingEntry.lab[1] ? existingEntry.lab[1].toString() : null;
-            if (!labAsst2 || excludedAsst1Set.has(labAsst2)) {
+            // 3. Select Lab Assistant 2 from Import Allotment Records (unless user explicitly requested only 1 assistant)
+            let labAsst2 = explicitSingleAssistantOnly ? '' : (Array.isArray(existingEntry.lab) && existingEntry.lab[1] ? existingEntry.lab[1].toString() : null);
+            if (!explicitSingleAssistantOnly && (!labAsst2 || excludedAsst1Set.has(labAsst2))) {
               const subRankings = historicalRankings[subId]?.rankings || [];
               const candidate = subRankings.find(r =>
                 !excludedAsst1Set.has(r.teacherId) &&
@@ -1270,7 +1282,9 @@ exports.createTimetable = async (req, res) => {
 // @access  Private (Admin)
 exports.updateTimetable = async (req, res) => {
   try {
-    const existing = await Timetable.findById(req.params.id).populate('division', 'divisionName semester program');
+    const existing = await Timetable.findById(req.params.id)
+      .populate('division', 'divisionName semester program')
+      .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType subjectCategory department semester');
     if (!existing) return res.status(404).json({ success: false, error: 'Timetable not found' });
 
     const updatePayload = { ...req.body };
@@ -1282,7 +1296,7 @@ exports.updateTimetable = async (req, res) => {
     if (Array.isArray(req.body.generatedSchedule)) {
       const otherTimetables = await Timetable.find({ _id: { $ne: existing._id } })
         .populate('division', 'divisionName semester program')
-        .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType')
+        .populate('generatedSchedule.subject', 'subjectCode subjectName subjectType subjectCategory')
         .populate('generatedSchedule.faculty', 'name')
         .populate('generatedSchedule.room', 'roomNumber')
         .populate('generatedSchedule.labRoom', 'labName roomNumber')
@@ -1298,6 +1312,7 @@ exports.updateTimetable = async (req, res) => {
         currentTimetableId: existing._id,
         currentDivisionName: existing.division?.divisionName || existing.roomAllocations?.divisionName || '',
         otherTimetables,
+        existingSchedule: existing.generatedSchedule,
       });
 
       if (!validation.valid) {

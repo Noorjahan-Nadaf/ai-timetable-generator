@@ -401,6 +401,11 @@ def build_lab_group_sessions(division_name, division_letter, subject, semester, 
                         "name": f"Lab {batch_index + 1}",
                         "capacity": 30
                     }
+            raw_asst_count = batch_timing.get('labAssistantCount') if isinstance(batch_timing, dict) else None
+            explicit_assistants_static = [str(a) for a in (batch_timing.get('labAssistants') or []) if a]
+            desired_asst_count = int(raw_asst_count) if raw_asst_count is not None and str(raw_asst_count).isdigit() and int(raw_asst_count) >= 1 else 2
+            desired_asst_count = max(desired_asst_count, len(explicit_assistants_static))
+
             sess_suffix = f"_{sess_idx}" if sess_idx > 0 else ""
             lab_session = {
                 "id": f"{division_name}_{subject.get('_id')}_{batch_name}{sess_suffix}",
@@ -413,13 +418,14 @@ def build_lab_group_sessions(division_name, division_letter, subject, semester, 
                 "num_batches": len(batch_names),
                 "assigned_lab": lab_room,
                 "explicit_room_locked": explicit_room_locked,
+                "desired_faculty_count": desired_asst_count,
                 "assigned_faculty": list(dict.fromkeys(
                     ([batch_timing.get('labFaculty')] if batch_timing.get('labFaculty') else [])
-                    + [str(a) for a in (batch_timing.get('labAssistants') or []) if a]
+                    + explicit_assistants_static
                 )),
                 "assigned_lab_faculty": batch_timing.get('labFaculty'),
-                "assigned_lab_assistants": [a for a in (batch_timing.get('labAssistants') or []) if a],
-                "explicit_assistants_locked": any(bool(a) for a in (batch_timing.get('labAssistants') or []))
+                "assigned_lab_assistants": explicit_assistants_static,
+                "explicit_assistants_locked": len(explicit_assistants_static) > 0
             }
             groups.append({
                 "id": f"{division_name}_lab_{subject.get('_id')}_{batch_name}{sess_suffix}",
@@ -481,20 +487,24 @@ def make_sub_session(div_name, batch_name, subject, num_batches, lab_room, fixed
     th_fac = fac_map.get('theory', '') if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, str) else '')
     lab_facs = fac_map.get('lab', []) if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, list) else [])
 
+    raw_asst_count = batch_timing.get('labAssistantCount') if isinstance(batch_timing, dict) else None
+    explicit_assistants = [str(a) for a in (batch_timing.get('labAssistants') or []) if a]
+    desired_count = int(raw_asst_count) if raw_asst_count is not None and str(raw_asst_count).isdigit() and int(raw_asst_count) >= 1 else 2
+
     assigned_faculty = []
     if batch_timing.get('labFaculty'):
         assigned_faculty.append(str(batch_timing.get('labFaculty')))
     elif th_fac:
         assigned_faculty.append(str(th_fac))
 
-    explicit_assistants = [str(a) for a in (batch_timing.get('labAssistants') or []) if a]
     if explicit_assistants:
         for aid in explicit_assistants:
             if aid not in assigned_faculty:
                 assigned_faculty.append(aid)
+    desired_count = max(desired_count, len(assigned_faculty))
     if lab_facs:
         for aid in lab_facs:
-            if aid and str(aid) not in assigned_faculty and len(assigned_faculty) < 2:
+            if aid and str(aid) not in assigned_faculty and len(assigned_faculty) < desired_count:
                 assigned_faculty.append(str(aid))
 
     return {
@@ -507,6 +517,7 @@ def make_sub_session(div_name, batch_name, subject, num_batches, lab_room, fixed
         "num_batches": num_batches,
         "assigned_lab": lab_room,
         "explicit_room_locked": bool(batch_timing.get('labRoom')),
+        "desired_faculty_count": desired_count,
         "assigned_faculty": assigned_faculty,
         "assigned_lab_faculty": batch_timing.get('labFaculty') or (th_fac if th_fac else None),
         "assigned_lab_assistants": explicit_assistants or [aid for aid in assigned_faculty if aid != th_fac],
@@ -955,7 +966,6 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         for sub_session in session['sessions']:
             sub_id = str(sub_session['subject'].get('_id'))
             is_full_class = (sub_session.get('batch') == 'Full Class')
-            needed_facs = 2
 
             fac_map = faculty_mapping.get(div_name, {}).get(sub_id, faculty_mapping.get(sub_id, {}))
             th_fac = fac_map.get('theory', '') if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, str) else '')
@@ -965,6 +975,8 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
             mapped_ids = raw_assigned or (
                 fac_map.get('lab', []) if isinstance(fac_map, dict) else (fac_map if isinstance(fac_map, list) else [])
             )
+            desired_facs = int(sub_session.get('desired_faculty_count') or 2)
+            needed_facs = max(desired_facs, len(dict.fromkeys([str(m) for m in raw_assigned if m])))
 
             slot_busy_facs = set(used_fac_ids)
             if occupied_slots and require_free:
@@ -1143,6 +1155,9 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         else:
             labs_dynamic.append(session)
 
+    div_lab_slot_counts = {d: {ls: 0 for ls in valid_lab_start_indices} for d in div_names}
+    div_day_lab_counts = {d: {day: 0 for day in DAYS} for d in div_names}
+
     # 1. Place Fixed Labs
     for session, matching_lab_config in labs_fixed:
         div_name = session.get('division', 'DIV-A')
@@ -1156,6 +1171,9 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
         if group_teachers is None or group_rooms is None:
             group_teachers, group_rooms = resolve_lab_resources_for_slot(session, div_name, occupied_slots, require_free=False)
         mark_lab_booked(occupied_slots, div_name, is_full_class, batch_names, group_teachers, group_rooms, None)
+        if not _is_project_lab_group(session):
+            div_lab_slot_counts.setdefault(div_name, {})[slot_idx] = div_lab_slot_counts.get(div_name, {}).get(slot_idx, 0) + 1
+            div_day_lab_counts.setdefault(div_name, {})[day] = div_day_lab_counts.get(div_name, {}).get(day, 0) + 1
 
         timetable.append({
             "session": session,
@@ -1167,7 +1185,7 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
             "fixed": True
         })
 
-    # 2. Place Dynamic Labs (with dynamic room & faculty resolution per candidate slot)
+    # 2. Place Dynamic Labs (with varied timing preference across morning, mid-morning & afternoon)
     for session in labs_dynamic:
         div_name = session.get('division', 'DIV-A')
         sub_sessions = session.get('sessions', [])
@@ -1181,8 +1199,17 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                 saturday_ok = d != 'Saturday' or (idx in saturday_valid_indices and idx + 1 in saturday_valid_indices)
                 if saturday_ok and idx >= start_idx:
                     lab_slots.append((d, idx))
-        # Prioritize weekday lab slots over Saturday to avoid empty weekday gaps
-        lab_slots.sort(key=lambda x: (1 if x[0] == 'Saturday' else 0, random.random()))
+        slot_counts = div_lab_slot_counts.get(div_name, {})
+        day_counts = div_day_lab_counts.get(div_name, {})
+        # Soft preference: distribute labs across distinct 2-hr time windows and weekdays (morning/mid-morning before afternoon)
+        lab_slots.sort(key=lambda x: (
+            1 if x[0] == 'Saturday' else 0,
+            slot_counts.get(x[1], 0),
+            day_counts.get(x[0], 0),
+            1 if x[1] >= 5 else 0,
+            x[1],
+            random.random()
+        ))
 
         placed = False
         for strict_mode in (True, False):
@@ -1214,6 +1241,8 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                     continue
 
                 mark_lab_booked(occupied_slots, div_name, is_full_class, batch_names, group_teachers, group_rooms, None)
+                div_lab_slot_counts.setdefault(div_name, {})[slot_idx] = div_lab_slot_counts.get(div_name, {}).get(slot_idx, 0) + 1
+                div_day_lab_counts.setdefault(div_name, {})[day] = div_day_lab_counts.get(div_name, {}).get(day, 0) + 1
                 timetable.append({
                     "session": session,
                     "day": day,
@@ -1387,7 +1416,9 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                 if day != 'Saturday' and slot_idx > 5 and day not in full_days_per_div[div_name]:
                     continue
                 available_slots.append((day, slot_idx))
-        random.shuffle(available_slots)
+        available_slots.sort(
+            key=lambda x: (1 if x[0] == 'Saturday' else 0, 1 if x[1] >= 5 else 0, x[1], random.random())
+        )
 
         for (day, slot_idx) in available_slots:
             if (day, slot_idx) not in occupied[div_name] and (day, slot_idx) not in reserved_fixed[div_name]:
@@ -1534,27 +1565,32 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
             base_day_stats[d_k] = (occ_q, day_allowed_q, b_gaps)
 
         def _theory_gap_rank(d_q, s_q):
+            is_evening = 1 if s_q >= 5 else 0
+            day_allowed_full = [s for s in allowed_theory_indices if s in saturday_valid_indices] if d_q == 'Saturday' else allowed_theory_indices
+            eff_start = day_allowed_full[0] if day_allowed_full else global_start_idx
             st_q = base_day_stats.get(d_q)
             if not st_q:
-                return (0, 1)
+                leading_empty = sum(1 for s in day_allowed_full if s < s_q)
+                return (0, leading_empty, is_evening, 0, s_q)
             occ_q, day_allowed_q, b_gaps = st_q
             a_mn = min(occ_q) if s_q >= min(occ_q) else s_q
             a_mx = max(occ_q) if s_q <= max(occ_q) else s_q
             a_gaps = sum(1 for s in day_allowed_q if a_mn <= s <= a_mx and (not is_8am_q or s != 4) and s != s_q and s not in occ_q)
+            leading_empty = sum(1 for s in day_allowed_q if s < a_mn and s != s_q)
             adj_pen = 0 if ((s_q - 1) in occ_q or (s_q + 1) in occ_q or (is_8am_q and ((s_q == 5 and 3 in occ_q) or (s_q == 3 and 5 in occ_q)))) else 1
-            return (a_gaps - b_gaps, adj_pen)
+            return (max(0, a_gaps - b_gaps), leading_empty, is_evening, adj_pen, s_q)
 
         if is_audit:
             after_lunch = [(d, s) for (d, s) in available_slots if s in [6, 5]]
-            after_lunch.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0), 0 if x[1] == 6 else 1, random.random()))
+            after_lunch.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0, 0, 0, 0), 0 if x[1] == 6 else 1, random.random()))
             before_lunch = [sl for sl in available_slots if sl[1] not in [6, 5]]
-            before_lunch.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0), random.random()))
+            before_lunch.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0, 0, 0, 0), random.random()))
             shuffled_slots = after_lunch + before_lunch
         elif is_math and int(semester) in [1, 2, 3, 4]:
             morning = [(d, s) for (d, s) in available_slots if s in [global_start_idx, global_start_idx + 1, global_start_idx + 2]]
-            morning.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0), random.random()))
+            morning.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0, 0, 0, 0), random.random()))
             rest = [(d, s) for (d, s) in available_slots if s not in [global_start_idx, global_start_idx + 1, global_start_idx + 2]]
-            rest.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0), random.random()))
+            rest.sort(key=lambda x: (1 if x[0] in used_days else 0, _theory_gap_rank(x[0], x[1]) if entry_mode == "dynamic" else (0, 0, 0, 0, 0), random.random()))
             shuffled_slots = morning + rest
         elif entry_mode == "dynamic":
             rank_cache = {(d, s): _theory_gap_rank(d, s) for (d, s) in available_slots}
@@ -1564,13 +1600,19 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                     1 if x[0] in used_days else 0,
                     rank_cache[x][0],
                     rank_cache[x][1],
+                    rank_cache[x][2],
+                    rank_cache[x][3],
                     1 if x[0] == 'Saturday' else 0,
+                    len(occ_by_day.get(x[0], set())),
                     x[1],
                     random.random()
                 )
             )
         else:
-            shuffled_slots = sorted(available_slots, key=lambda x: (1 if x[0] in used_days else 0, random.random()))
+            shuffled_slots = sorted(
+                available_slots,
+                key=lambda x: (1 if x[0] in used_days else 0, 1 if x[1] >= 5 else 0, x[1], random.random())
+            )
 
         fac_map = faculty_mapping.get(div_name, {}).get(sub_id, faculty_mapping.get(sub_id, {}))
         th_fac = fac_map.get('theory', '')
@@ -1745,7 +1787,7 @@ def create_individual(sessions, teachers, faculty_mapping, rooms, fixed_timings,
                 for aid in (fac_map.get('lab') or []):
                     if aid and str(aid) not in asst_ids:
                         asst_ids.append(str(aid))
-            for aid in asst_ids[:2]:
+            for aid in asst_ids:
                 t_obj = next((t for t in teachers if get_t_id(t) == aid), None)
                 if t_obj:
                     mapped_facs.append(t_obj)
@@ -1977,7 +2019,7 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None,
                 import itertools
                 best_comb = None
                 best_perm = None
-                best_score = (float('inf'), float('inf'), 999, 999)
+                best_score = (float('inf'), float('inf'), float('inf'), float('inf'), 999, 999)
                 is_8am = (global_start_idx == 0)
 
                 # Precompute slot compatibility table once per (division, day)
@@ -2014,6 +2056,7 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None,
                     cl = sum(1 for idx, _ in enumerate(non_fixed_entries) if not slot_ok_map[(idx, slots_tuple[idx])])
                     return cl, non_fixed_entries
 
+                first_allowed_slot = day_allowed_indices[0] if day_allowed_indices else global_start_idx
                 for comb in itertools.combinations(available, k):
                     comb_sorted = sorted(comb)
                     comb_set = set(comb_sorted)
@@ -2025,18 +2068,20 @@ def pack_individual(individual, global_start_idx=0, semester=1, start_time=None,
                         gaps = sum(1 for s in day_allowed_indices if min_s <= s <= max_s and s != 4 and s not in combined)
                     else:
                         gaps = sum(1 for s in day_allowed_indices if min_s <= s <= max_s and s not in combined)
+                    leading_empty = sum(1 for s in day_allowed_indices if s < min_s and (not is_8am or s != 4))
+                    evening_non_fixed = sum(1 for s in comb_set if s >= 5)
 
-                    # Prune early if best_score already achieved 0 clashes and this gap profile cannot improve
-                    if best_score[0] == 0 and (0, gaps, max_s, min_s) >= best_score:
+                    # Prune early if best_score already achieved 0 clashes and this morning-first profile cannot improve
+                    if best_score[0] == 0 and (0, evening_non_fixed, gaps + leading_empty, gaps, max_s, min_s) >= best_score:
                         continue
 
                     comb_clashes, matched_entries = _match_entries_to_slots(comb_sorted)
-                    score = (comb_clashes, gaps, max_s, min_s)
+                    score = (comb_clashes, evening_non_fixed, gaps + leading_empty, gaps, max_s, min_s)
                     if score < best_score:
                         best_score = score
                         best_comb = comb_sorted
                         best_perm = matched_entries
-                        if comb_clashes == 0 and gaps == 0:
+                        if comb_clashes == 0 and evening_non_fixed == 0 and leading_empty == 0 and gaps == 0 and min_s == first_allowed_slot:
                             break
                             
                 if best_comb:
@@ -2592,7 +2637,7 @@ def has_hard_lab_conflicts(individual, in_memory_bookings=None, semester=1, star
         return True
     return False
 
-def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_idx=0, semester=1, start_time=None, in_memory_bookings=None):
+def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_idx=0, semester=1, start_time=None, in_memory_bookings=None, include_soft_prefs=True):
     global_start_idx, allowed_theory_indices, valid_lab_start_indices, saturday_valid_indices = get_semester_timing_config(semester, start_time)
     pack_individual(individual, global_start_idx, semester, start_time, in_memory_bookings)
     conflicts = 0
@@ -2600,6 +2645,8 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
     room_time = {}
     division_time = {}
     day_slots = {}
+    theory_evening_slots = {}
+    div_lab_slot_usage = {}
     batch_time = {}
     division_lab_slots = {}
     division_lab_counts = {}
@@ -2609,6 +2656,9 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
             continue
         div = entry['session'].get('division', 'DIV-A')
         duration = entry['session'].get('duration', 1)
+        if not _entry_is_project(entry):
+            s_start = entry['slot_idx']
+            div_lab_slot_usage.setdefault(div, {})[s_start] = div_lab_slot_usage.get(div, {}).get(s_start, 0) + 1
         if div not in division_lab_slots:
             division_lab_slots[div] = set()
         division_lab_counts.setdefault(div, {})
@@ -2630,6 +2680,8 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
         if div not in day_slots: day_slots[div] = {d: [] for d in DAYS}
         for i in range(duration):
             day_slots[div][day].append(slot_idx + i)
+            if entry['session'].get('type') != 'lab_group' and not _entry_is_project(entry) and (slot_idx + i) >= 5:
+                theory_evening_slots.setdefault(div, {}).setdefault(day, set()).add(slot_idx + i)
             
         # Check out of bounds or disallowed slot index
         for i in range(duration):
@@ -2748,8 +2800,26 @@ def calculate_fitness(individual, teachers, faculty_max_workloads, global_start_
                     range_allowed = [s for s in allowed_theory_indices if min_s <= s <= max_s]
                 gaps = len(set(range_allowed) - present_slots)
                 conflicts += gaps * 50000
+                day_allowed_all = [s for s in allowed_theory_indices if s in saturday_valid_indices] if day == 'Saturday' else allowed_theory_indices
+                leading_empty = len([s for s in day_allowed_all if s < min_s and (not is_8am or s != 4)])
+                if include_soft_prefs and leading_empty > 0:
+                    conflicts += leading_empty * 30000
+                evening_theory_hours = len(theory_evening_slots.get(div, {}).get(day, set()))
+                if include_soft_prefs and evening_theory_hours > 0:
+                    conflicts += evening_theory_hours * 1500
                 if len(set(slots)) > MAX_DAILY_WORKING_HOURS + 2:
                     conflicts += 10
+
+    # Soft constraint: distribute non-project lab blocks across distinct 2-hour time windows
+    if include_soft_prefs and len(valid_lab_start_indices) >= 2:
+        for div, slot_map in div_lab_slot_usage.items():
+            total_labs = sum(slot_map.values())
+            if total_labs < 2:
+                continue
+            counts = [slot_map.get(ls, 0) for ls in valid_lab_start_indices]
+            repeat_pairs = sum(c * (c - 1) // 2 for c in counts)
+            if repeat_pairs > 0:
+                conflicts += repeat_pairs * 8000
 
     # Faculty Workload Excess Penalty Check
     for t_id, slots in faculty_time.items():
@@ -3111,6 +3181,32 @@ def auto_schedule_electives(elective_groups, request, divs, global_start_idx, al
 
     assigned_elective_slots_overall = set()
 
+    is_sem7_ug = (int(getattr(request, 'semester', 0) or 0) == 7 and getattr(request, 'program', 'UG') != 'PG')
+    sem7_manual_occupied = set()
+    sem7_late_reserved_days = set()
+    sem7_target_reserved_lab_days = 0
+    if is_sem7_ug:
+        for _d_name, _sub_timings in request.fixedTimings.items():
+            for _s_id, _s_slots in _sub_timings.items():
+                for _sl in _s_slots:
+                    if not isinstance(_sl, dict) or is_na_timing(_sl):
+                        continue
+                    _dy = _sl.get('day')
+                    _tm = _sl.get('time')
+                    if _dy in DAYS_ORDER and _tm in SLOTS:
+                        _si = SLOTS.index(_tm)
+                        sem7_manual_occupied.add((_dy, _si))
+                        if _sl.get('batch'):
+                            sem7_manual_occupied.add((_dy, _si + 1))
+                        if _si >= 5 and _dy != 'Saturday':
+                            sem7_late_reserved_days.add(_dy)
+        non_proj_lab_blocks = 0
+        for _s in request.subjects:
+            if (_s.get("practicalHours", 0) > 0 or _s.get("subjectType") == "lab") and not is_minor_or_major_project(_s):
+                _bat = len((getattr(request, 'divisions', None) or [{}])[0].get('batches') or ['A1', 'A2', 'A3']) if hasattr(request, 'divisions') else 3
+                non_proj_lab_blocks += max(1, _bat)
+        sem7_target_reserved_lab_days = 2 if non_proj_lab_blocks >= 3 else (1 if non_proj_lab_blocks >= 1 else 0)
+
     # Preference ranking for slots:
     # Prefer morning/afternoon non-lab theory windows when labs exist so 2-hour lab blocks stay available
     is_dynamic_mode = (getattr(request, 'entryMode', 'dynamic') == 'dynamic')
@@ -3156,7 +3252,54 @@ def auto_schedule_electives(elective_groups, request, divs, global_start_idx, al
 
     candidate_slots.sort(key=lambda x: x[2])
 
+    def _sem7_slot_priority(day, s_idx, occupied_union):
+        day_occ = {s for (dy, s) in occupied_union if dy == day}
+        day_allowed = [s for s in allowed_theory_indices if s in saturday_valid_indices] if day == 'Saturday' else allowed_theory_indices
+        is_8am = (global_start_idx == 0)
+        gaps_before = sum(1 for k in day_allowed if global_start_idx <= k < s_idx and k not in day_occ and (not is_8am or k != 4))
+        gap_pen = gaps_before * 250
+
+        if day == 'Saturday':
+            sat_pos = day_allowed.index(s_idx) if s_idx in day_allowed else 3
+            return 140 + gap_pen + sat_pos * 15
+
+        # Prefer packing mornings cleanly on days that already have fixed late slots (e.g. OE at 14:30)
+        late_bonus = -5 if day in sem7_late_reserved_days else 0
+
+        if s_idx == global_start_idx:
+            return 10 + late_bonus + gap_pen
+
+        if s_idx < 5:
+            morning_lab_starts = [ls for ls in valid_lab_starts_for_sem if ls < 5]
+            in_morn_lab = any(s_idx in (ls, ls + 1) for ls in morning_lab_starts)
+            if in_morn_lab:
+                # Check if this day's morning lab block is ALREADY used by an elective/fixed slot
+                matching_ls = next(ls for ls in morning_lab_starts if s_idx in (ls, ls + 1))
+                day_already_opened_lab = any(s in day_occ for s in (matching_ls, matching_ls + 1))
+                if day_already_opened_lab:
+                    # Continuing vertically on an already-opened morning keeps other days pristine for 2-hr labs
+                    return 14 + (s_idx - global_start_idx) + late_bonus + gap_pen
+                free_lab_days = sum(
+                    1 for wd in DAYS_ORDER[:-1]
+                    if all(
+                        not any(s in {os for (ody, os) in occupied_union if ody == wd} for s in (ls, ls + 1))
+                        for ls in morning_lab_starts
+                    )
+                )
+                lab_break_pen = 45 if free_lab_days <= sem7_target_reserved_lab_days else 18
+                return 12 + (s_idx - global_start_idx) + lab_break_pen + late_bonus + gap_pen
+            # Non-lab morning slot (e.g. 12:30 for 9 AM start) when gaps_before == 0
+            return 16 + (s_idx - global_start_idx) + late_bonus + gap_pen
+
+        # Weekday afternoon/evening (>= 5): heavily disfavored unless weekday mornings are exhausted
+        return 120 + (s_idx - 5) * 15 + gap_pen
+
     def _group_slot_order():
+        if is_sem7_ug:
+            occupied_union = sem7_manual_occupied | assigned_elective_slots_overall
+            scored = [(day, s_idx, _sem7_slot_priority(day, s_idx, occupied_union)) for (day, s_idx, _) in candidate_slots]
+            scored.sort(key=lambda x: (x[2], DAYS_ORDER.index(x[0]), x[1]))
+            return scored
         if not is_dynamic_mode:
             return candidate_slots
         def _dyn_key(item):
@@ -3241,46 +3384,89 @@ def auto_schedule_electives(elective_groups, request, divs, global_start_idx, al
                 return False, set()
             return True, set(slot_teacher_subject.keys())
 
-        ordered_group_slots = _group_slot_order()
-        # Pass 1: Try to pick slots on different days
-        for day, s_idx, score in ordered_group_slots:
-            if len(chosen_slots) >= hours_needed:
-                break
-            if day in chosen_days:
-                continue
-            if (day, s_idx) in assigned_elective_slots_overall:
-                continue
+        if is_sem7_ug:
+            def _pick_sem7_slot(require_diff_day, max_score=None):
+                dyn_occ = sem7_manual_occupied | assigned_elective_slots_overall | set(chosen_slots)
+                scored_cands = [
+                    (day, s_idx, _sem7_slot_priority(day, s_idx, dyn_occ))
+                    for (day, s_idx, _) in candidate_slots
+                ]
+                scored_cands.sort(key=lambda x: (x[2], DAYS_ORDER.index(x[0]), x[1]))
+                for day, s_idx, sc in scored_cands:
+                    if max_score is not None and sc >= max_score:
+                        continue
+                    if require_diff_day and day in chosen_days:
+                        continue
+                    if (day, s_idx) in chosen_slots or (day, s_idx) in assigned_elective_slots_overall:
+                        continue
+                    if any((day, s_idx) in reserved_slots_per_div[d['name']] for d in divs):
+                        continue
+                    ok, slot_teachers = check_elective_slot_feasible(day, s_idx)
+                    if not ok:
+                        continue
+                    chosen_slots.append((day, s_idx))
+                    chosen_days.add(day)
+                    for t_id in slot_teachers:
+                        booked_teachers.add((day, s_idx, t_id))
+                    return True
+                return False
 
-            div_conflict = any((day, s_idx) in reserved_slots_per_div[d['name']] for d in divs)
-            if div_conflict:
-                continue
-
-            ok, slot_teachers = check_elective_slot_feasible(day, s_idx)
-            if not ok:
-                continue
-
-            chosen_slots.append((day, s_idx))
-            chosen_days.add(day)
-            for t_id in slot_teachers:
-                booked_teachers.add((day, s_idx, t_id))
-
-        # Pass 2: If needed more slots, allow multiple slots on the same day if necessary
-        if len(chosen_slots) < hours_needed:
+            # Stage 1: Prefer different weekday mornings with zero gaps (score < 110)
+            while len(chosen_slots) < hours_needed:
+                if not _pick_sem7_slot(require_diff_day=True, max_score=110):
+                    break
+            # Stage 2: Allow stacking on already-chosen weekdays if it keeps zero gaps & morning (< 110)
+            while len(chosen_slots) < hours_needed:
+                if not _pick_sem7_slot(require_diff_day=False, max_score=110):
+                    break
+            # Stage 3: Fallback (still prefers non-gapping afternoon/Saturday before gapping slots)
+            while len(chosen_slots) < hours_needed:
+                if not _pick_sem7_slot(require_diff_day=True, max_score=None):
+                    break
+            while len(chosen_slots) < hours_needed:
+                if not _pick_sem7_slot(require_diff_day=False, max_score=None):
+                    break
+        else:
+            ordered_group_slots = _group_slot_order()
+            # Pass 1: Try to pick slots on different days
             for day, s_idx, score in ordered_group_slots:
                 if len(chosen_slots) >= hours_needed:
                     break
-                if (day, s_idx) in chosen_slots or (day, s_idx) in assigned_elective_slots_overall:
+                if day in chosen_days:
                     continue
+                if (day, s_idx) in assigned_elective_slots_overall:
+                    continue
+
                 div_conflict = any((day, s_idx) in reserved_slots_per_div[d['name']] for d in divs)
                 if div_conflict:
                     continue
+
                 ok, slot_teachers = check_elective_slot_feasible(day, s_idx)
                 if not ok:
                     continue
 
                 chosen_slots.append((day, s_idx))
+                chosen_days.add(day)
                 for t_id in slot_teachers:
                     booked_teachers.add((day, s_idx, t_id))
+
+            # Pass 2: If needed more slots, allow multiple slots on the same day if necessary
+            if len(chosen_slots) < hours_needed:
+                for day, s_idx, score in ordered_group_slots:
+                    if len(chosen_slots) >= hours_needed:
+                        break
+                    if (day, s_idx) in chosen_slots or (day, s_idx) in assigned_elective_slots_overall:
+                        continue
+                    div_conflict = any((day, s_idx) in reserved_slots_per_div[d['name']] for d in divs)
+                    if div_conflict:
+                        continue
+                    ok, slot_teachers = check_elective_slot_feasible(day, s_idx)
+                    if not ok:
+                        continue
+
+                    chosen_slots.append((day, s_idx))
+                    for t_id in slot_teachers:
+                        booked_teachers.add((day, s_idx, t_id))
 
         # Register chosen slots across ALL divisions in request.fixedTimings
         for day, s_idx in chosen_slots:
@@ -3880,15 +4066,182 @@ def _generate_timetable_internal(request: GenerationRequest):
         teachers=request.teachers,
         faculty_max_workloads=request.facultyMaxWorkloads
     )
+    def _count_div_day_leading_gaps(ind, div_n, day_n):
+        slots = []
+        for e in ind:
+            if e['session'].get('division', 'DIV-A') == div_n and e['day'] == day_n:
+                dur = e['session'].get('duration', 1)
+                for off in range(dur):
+                    slots.append(e['slot_idx'] + off)
+        if not slots:
+            return 0
+        present = set(slots)
+        mn = min(present)
+        is_8am = (global_start_idx == 0)
+        day_allowed = [s for s in allowed_theory_indices if s in saturday_valid_indices] if day_n == 'Saturday' else allowed_theory_indices
+        return len([s for s in day_allowed if s < mn and (not is_8am or s != 4)])
+
+    def _pull_evening_labs_to_morning(individual):
+        lab_entries = [
+            e for e in individual
+            if not e.get('fixed')
+            and e.get('session', {}).get('type') == 'lab_group'
+            and not _entry_is_project(e)
+        ]
+        if len(lab_entries) == 0:
+            return individual
+
+        def _div_lab_slot_counts(div_name_q):
+            counts_q = {ls: 0 for ls in valid_lab_start_indices}
+            for e in individual:
+                if (
+                    e.get('session', {}).get('type') == 'lab_group'
+                    and e.get('session', {}).get('division', 'DIV-A') == div_name_q
+                    and not _entry_is_project(e)
+                ):
+                    counts_q[e['slot_idx']] = counts_q.get(e['slot_idx'], 0) + 1
+            return counts_q
+
+        # Move evening/Saturday or overly repeated labs to under-used 2-hour windows without creating gaps or conflicts
+        def _try_relocate_lab(entry, candidate_slots):
+            div_n = entry['session'].get('division', 'DIV-A')
+            sub_sessions = entry['session'].get('sessions', [])
+            is_full = any(ss.get('batch') == 'Full Class' for ss in sub_sessions)
+            batch_names = [ss.get('batch') for ss in sub_sessions if ss.get('batch') and ss.get('batch') != 'Full Class']
+            fids = set(_entry_fac_ids(entry))
+
+            for cand_d, cand_s in candidate_slots:
+                if cand_d == entry['day'] and cand_s == entry['slot_idx']:
+                    continue
+                if cand_d == 'Saturday' and (cand_s not in saturday_valid_indices or (cand_s + 1) not in saturday_valid_indices):
+                    continue
+                slots = [(cand_d, cand_s), (cand_d, cand_s + 1)]
+                if any((cand_d, sn, fid) in (in_mem_bookings.get('teachers', set()) if in_mem_bookings else set()) for _, sn in slots for fid in fids):
+                    continue
+
+                busy_rooms = set()
+                if in_mem_bookings:
+                    for (bd, bs, brid) in in_mem_bookings.get('rooms', set()):
+                        if bd == cand_d and bs in (cand_s, cand_s + 1):
+                            busy_rooms.add(brid)
+
+                slot_blocked = False
+                for other in individual:
+                    if other is entry or other['day'] != cand_d:
+                        continue
+                    o_s = other['slot_idx']
+                    o_d = other['session'].get('duration', 1)
+                    if not any(o_s <= sn < o_s + o_d for _, sn in slots):
+                        continue
+                    if any(fid in _entry_fac_ids(other) for fid in fids):
+                        slot_blocked = True
+                        break
+                    for rn in _entry_room_norms(other):
+                        busy_rooms.add(rn)
+                    if other['session'].get('division', 'DIV-A') == div_n:
+                        if other['session'].get('type') != 'lab_group':
+                            slot_blocked = True
+                            break
+                        o_ss = other['session'].get('sessions', [])
+                        if is_full or any(ss.get('batch') == 'Full Class' for ss in o_ss):
+                            slot_blocked = True
+                            break
+                        if any(ss.get('batch') in batch_names for ss in o_ss):
+                            slot_blocked = True
+                            break
+                if slot_blocked:
+                    continue
+
+                cur_rms = entry.get('room', [])
+                resolved_rms = []
+                local_rms = set()
+                room_ok = True
+                for r_i, ss in enumerate(sub_sessions):
+                    rm = cur_rms[r_i] if r_i < len(cur_rms) else None
+                    rn_set = {normalize_room_identifier(str(rm.get(rf) or '')) for rf in ('_id', 'id', 'roomNumber', 'labName') if isinstance(rm, dict) and rm.get(rf)}
+                    if not rn_set or (rn_set & local_rms) or (rn_set & busy_rooms):
+                        if ss.get('explicit_room_locked') or not request.labsConfig:
+                            room_ok = False
+                            break
+                        req_cap = 60 if ss.get('batch') == 'Full Class' else 30
+                        cands = get_candidate_lab_rooms(ss['subject'], request.labsConfig, used_room_ids=(busy_rooms | local_rms), required_capacity=req_cap)
+                        if not cands and req_cap > 30:
+                            cands = get_candidate_lab_rooms(ss['subject'], request.labsConfig, used_room_ids=(busy_rooms | local_rms), required_capacity=30)
+                        if not cands:
+                            room_ok = False
+                            break
+                        pk = cands[0]
+                        rm = {
+                            "_id": str(pk.get('_id') or pk.get('id') or ''),
+                            "labName": pk.get('labName') or pk.get('name') or 'Lab',
+                            "roomNumber": pk.get('labName') or pk.get('name') or 'Lab',
+                            "labType": pk.get('labType') or '',
+                            "capacity": pk.get('capacity', 30)
+                        }
+                        rn_set = {normalize_room_identifier(str(rm.get(rf) or '')) for rf in ('_id', 'id', 'roomNumber', 'labName') if rm.get(rf)}
+                    local_rms.update(rn_set)
+                    resolved_rms.append(rm)
+
+                if not room_ok:
+                    continue
+
+                entry['day'] = cand_d
+                entry['slot_idx'] = cand_s
+                entry['room'] = resolved_rms
+                return True
+            return False
+
+        # Step 1: Pull evening/Saturday labs into morning ONLY when it reduces or maintains balanced slot variety
+        morning_slots_weekday = [(d, ls) for ls in sorted(s for s in valid_lab_start_indices if s < 5) for d in DAYS[:-1]]
+        for entry in lab_entries:
+            if entry['day'] != 'Saturday' and entry['slot_idx'] < 5:
+                continue
+            div_n = entry['session'].get('division', 'DIV-A')
+            counts_now = _div_lab_slot_counts(div_n)
+            cur_s = entry['slot_idx']
+            cands = [
+                (d, ls) for (d, ls) in morning_slots_weekday
+                if (entry['day'] == 'Saturday') or (counts_now.get(ls, 0) + 1 <= counts_now.get(cur_s, 1) - 1) or (_count_div_day_gaps(individual, div_n, entry['day']) > 0 and counts_now.get(ls, 0) <= counts_now.get(cur_s, 1))
+            ]
+            if cands:
+                _try_relocate_lab(entry, cands)
+
+        # Step 2: Diversify repeated lab timings across morning, mid-morning & afternoon without creating day gaps
+        if len(valid_lab_start_indices) >= 2:
+            for div_n in sorted(set(e['session'].get('division', 'DIV-A') for e in lab_entries)):
+                for _ in range(len(lab_entries)):
+                    counts_now = _div_lab_slot_counts(div_n)
+                    max_c = max(counts_now.values()) if counts_now else 0
+                    min_c = min(counts_now.values()) if counts_now else 0
+                    if max_c - min_c <= 1:
+                        break
+                    over_used = {ls for ls, c in counts_now.items() if c == max_c}
+                    under_used = sorted((ls for ls, c in counts_now.items() if c < max_c - 1), key=lambda s: (1 if s >= 5 else 0, counts_now[s], s))
+                    moved_any = False
+                    for entry in [e for e in lab_entries if e['session'].get('division', 'DIV-A') == div_n and e['slot_idx'] in over_used]:
+                        cands = [(d, ls) for ls in under_used for d in DAYS[:-1]]
+                        if _try_relocate_lab(entry, cands):
+                            moved_any = True
+                            break
+                    if not moved_any:
+                        break
+
+        return individual
+
     def minimize_timetable_gaps(individual):
+        before_labs = [(id(e), e['day'], e['slot_idx']) for e in individual if e.get('session', {}).get('type') == 'lab_group']
+        individual = _pull_evening_labs_to_morning(individual)
+        after_labs = [(id(e), e['day'], e['slot_idx']) for e in individual if e.get('session', {}).get('type') == 'lab_group']
         div_names_g = list(set(e['session'].get('division', 'DIV-A') for e in individual))
         is_8am = (global_start_idx == 0)
-        changed_any = False
+        changed_any = (before_labs != after_labs)
         for _ in range(3):
             progressed = False
             for d_name in div_names_g:
                 for gap_day in DAYS:
-                    if _count_div_day_gaps(individual, d_name, gap_day) <= 0:
+                    internal_g = _count_div_day_gaps(individual, d_name, gap_day)
+                    leading_g = _count_div_day_leading_gaps(individual, d_name, gap_day)
+                    if internal_g <= 0 and leading_g <= 0:
                         continue
                     present_here = set()
                     gap_day_subs = set()
@@ -3904,7 +4257,7 @@ def _generate_timetable_internal(request: GenerationRequest):
                         continue
                     mn, mx = min(present_here), max(present_here)
                     day_allowed = [s for s in allowed_theory_indices if s in saturday_valid_indices] if gap_day == 'Saturday' else allowed_theory_indices
-                    missing_slots = sorted(s for s in day_allowed if mn < s < mx and s not in present_here and (not is_8am or s != 4))
+                    missing_slots = sorted(s for s in day_allowed if s < mx and s not in present_here and (not is_8am or s != 4))
                     if not missing_slots:
                         continue
 
@@ -3915,14 +4268,16 @@ def _generate_timetable_internal(request: GenerationRequest):
                         and e['session'].get('type') not in ['lab_group', 'elective_group']
                         and not _entry_is_project(e)
                         and e['session'].get('duration', 1) == 1
-                        and e['day'] != gap_day
+                        and (e['day'] != gap_day or e['slot_idx'] >= 5 or e['slot_idx'] > mx or e['slot_idx'] == mx)
                     ]
 
                     def _src_day_slot_count(src_d):
                         return sum(1 for e in individual if e['session'].get('division', 'DIV-A') == d_name and e['day'] == src_d)
 
                     candidates.sort(key=lambda e: (
-                        1 if str(e['session'].get('subject', {}).get('_id', '')) in gap_day_subs else 0,
+                        0 if e['slot_idx'] >= 5 else 1,
+                        1 if (e['day'] != gap_day and str(e['session'].get('subject', {}).get('_id', '')) in gap_day_subs) else 0,
+                        -e['slot_idx'],
                         _src_day_slot_count(e['day'])
                     ))
 
@@ -3931,13 +4286,19 @@ def _generate_timetable_internal(request: GenerationRequest):
                         for cand in candidates:
                             src_day = cand['day']
                             src_slot = cand['slot_idx']
+                            if src_day == gap_day and src_slot <= m_slot:
+                                continue
                             if not _is_theory_slot_free(individual, cand, gap_day, m_slot, allow_batch_lab_overlap=False):
                                 continue
-                            before_pair = _count_div_day_gaps(individual, d_name, gap_day) + _count_div_day_gaps(individual, d_name, src_day)
+                            before_int = _count_div_day_gaps(individual, d_name, gap_day) + (0 if src_day == gap_day else _count_div_day_gaps(individual, d_name, src_day))
+                            before_lead = _count_div_day_leading_gaps(individual, d_name, gap_day) + (0 if src_day == gap_day else _count_div_day_leading_gaps(individual, d_name, src_day))
+                            before_eve = (1 if src_slot >= 5 else 0)
                             cand['day'] = gap_day
                             cand['slot_idx'] = m_slot
-                            after_pair = _count_div_day_gaps(individual, d_name, gap_day) + _count_div_day_gaps(individual, d_name, src_day)
-                            if after_pair < before_pair:
+                            after_int = _count_div_day_gaps(individual, d_name, gap_day) + (0 if src_day == gap_day else _count_div_day_gaps(individual, d_name, src_day))
+                            after_lead = _count_div_day_leading_gaps(individual, d_name, gap_day) + (0 if src_day == gap_day else _count_div_day_leading_gaps(individual, d_name, src_day))
+                            after_eve = (1 if m_slot >= 5 else 0)
+                            if (after_int + after_lead, after_eve, after_int) < (before_int + before_lead, before_eve, before_int) and after_int <= before_int:
                                 progressed = True
                                 changed_any = True
                                 filled = True
@@ -3948,8 +4309,377 @@ def _generate_timetable_internal(request: GenerationRequest):
                             break
             if not progressed:
                 break
+
+        # Pull any remaining evening / late non-fixed theories into earlier free morning slots (including sparse weekdays)
+        for _ in range(2):
+            moved_morning = False
+            for d_name in div_names_g:
+                late_theories = sorted(
+                    [
+                        e for e in individual
+                        if e['session'].get('division', 'DIV-A') == d_name
+                        and not e.get('fixed')
+                        and e['session'].get('type') not in ['lab_group', 'elective_group']
+                        and not _entry_is_project(e)
+                        and e['session'].get('duration', 1) == 1
+                        and e['day'] != 'Saturday'
+                        and e['slot_idx'] >= 4
+                    ],
+                    key=lambda e: -e['slot_idx']
+                )
+                for cand in late_theories:
+                    src_d = cand['day']
+                    src_s = cand['slot_idx']
+                    sub_id_c = str(cand['session'].get('subject', {}).get('_id', ''))
+                    morning_candidates = []
+                    for target_d in DAYS[:-1]:
+                        day_sub_dup = 1 if (target_d != src_d and any(
+                            e['session'].get('division', 'DIV-A') == d_name
+                            and e['day'] == target_d
+                            and str(e['session'].get('subject', {}).get('_id', '')) == sub_id_c
+                            for e in individual
+                        )) else 0
+                        for target_s in allowed_theory_indices:
+                            if target_s >= 5:
+                                continue
+                            if target_d == src_d and target_s >= src_s:
+                                continue
+                            if target_d != src_d and src_s < 5 and target_s >= src_s:
+                                continue
+                            morning_candidates.append((day_sub_dup, target_s, target_d))
+                    morning_candidates.sort(key=lambda item: (item[0], item[1]))
+
+                    for _, target_s, target_d in morning_candidates:
+                        if not _is_theory_slot_free(individual, cand, target_d, target_s, allow_batch_lab_overlap=False):
+                            continue
+                        before_score = (
+                            1 if src_s >= 5 else 0,
+                            _count_div_day_gaps(individual, d_name, src_d) + (0 if target_d == src_d else _count_div_day_gaps(individual, d_name, target_d)),
+                            _count_div_day_leading_gaps(individual, d_name, src_d) + (0 if target_d == src_d else _count_div_day_leading_gaps(individual, d_name, target_d)),
+                            src_s
+                        )
+                        cand['day'] = target_d
+                        cand['slot_idx'] = target_s
+                        after_score = (
+                            1 if target_s >= 5 else 0,
+                            _count_div_day_gaps(individual, d_name, src_d) + (0 if target_d == src_d else _count_div_day_gaps(individual, d_name, target_d)),
+                            _count_div_day_leading_gaps(individual, d_name, src_d) + (0 if target_d == src_d else _count_div_day_leading_gaps(individual, d_name, target_d)),
+                            target_s
+                        )
+                        if after_score < before_score and after_score[1] <= before_score[1]:
+                            moved_morning = True
+                            changed_any = True
+                            break
+                        cand['day'] = src_d
+                        cand['slot_idx'] = src_s
+            if not moved_morning:
+                break
+
         if changed_any:
             individual = pack_individual(individual, global_start_idx, request.semester, req_start_time, in_mem_bookings)
+        return individual
+
+    def _optimize_sem7_ug_gaps(individual):
+        """Compact Semester 7 UG timetables cleanly from morning without creating gaps or breaking hard constraints."""
+        div_names_7 = sorted(set(e['session'].get('division', 'DIV-A') for e in individual))
+        is_8am = (global_start_idx == 0)
+        booked_teachers_ext = in_mem_bookings.get('teachers', set()) if in_mem_bookings else set()
+        booked_rooms_ext = in_mem_bookings.get('rooms', set()) if in_mem_bookings else set()
+
+        def _div_metrics(ind, d_name):
+            total_int = 0
+            total_lead = 0
+            eve_empty_morn = 0
+            sat_cnt = 0
+            eve_cnt = 0
+            slot_sum = 0
+            for d in DAYS:
+                internal = _count_div_day_gaps(ind, d_name, d)
+                leading = _count_div_day_leading_gaps(ind, d_name, d)
+                total_int += internal
+                total_lead += leading
+                occ = set()
+                for e in ind:
+                    if e['session'].get('division', 'DIV-A') == d_name and e['day'] == d:
+                        for off in range(e['session'].get('duration', 1)):
+                            occ.add(e['slot_idx'] + off)
+                if not occ:
+                    continue
+                for s in occ:
+                    slot_sum += s
+                    if d == 'Saturday':
+                        sat_cnt += 1
+                    elif s >= 5:
+                        eve_cnt += 1
+                if d != 'Saturday' and any(s >= 5 for s in occ):
+                    if any(s < 5 and s not in occ and (not is_8am or s != 4) for s in allowed_theory_indices):
+                        eve_empty_morn += 1
+            return (total_int, total_lead, eve_empty_morn, sat_cnt, eve_cnt, slot_sum)
+
+        def _day_sub_dups(ind, d_name):
+            dups = 0
+            seen = {}
+            for e in ind:
+                if e['session'].get('division', 'DIV-A') != d_name:
+                    continue
+                if e['session'].get('type') in ('lab_group', 'elective_group') or _entry_is_project(e):
+                    continue
+                sid = str(e['session'].get('subject', {}).get('_id', ''))
+                if not sid:
+                    continue
+                k = (e['day'], sid)
+                seen[k] = seen.get(k, 0) + 1
+                if seen[k] > 1:
+                    dups += 1
+            return dups
+
+        def _can_place_lab(entry, cand_d, cand_s, ind):
+            if cand_d == 'Saturday' and (cand_s not in saturday_valid_indices or (cand_s + 1) not in saturday_valid_indices):
+                return False, None
+            div_n = entry['session'].get('division', 'DIV-A')
+            sub_sessions = entry['session'].get('sessions', [])
+            batch_names = {ss.get('batch') for ss in sub_sessions}
+            is_full = any(ss.get('batch') == 'Full Class' for ss in sub_sessions)
+            fids = set(_entry_fac_ids(entry))
+            slots = [(cand_d, cand_s), (cand_d, cand_s + 1)]
+            if any((cand_d, sn, fid) in booked_teachers_ext for _, sn in slots for fid in fids):
+                return False, None
+            busy_rooms = {brid for (bd, bs, brid) in booked_rooms_ext if bd == cand_d and bs in (cand_s, cand_s + 1)}
+            for other in ind:
+                if other is entry or other['day'] != cand_d:
+                    continue
+                o_s = other['slot_idx']
+                o_d = other['session'].get('duration', 1)
+                if not any(o_s <= sn < o_s + o_d for _, sn in slots):
+                    continue
+                if any(fid in _entry_fac_ids(other) for fid in fids):
+                    return False, None
+                for rn in _entry_room_norms(other):
+                    busy_rooms.add(rn)
+                if other['session'].get('division', 'DIV-A') == div_n:
+                    if other['session'].get('type') != 'lab_group':
+                        return False, None
+                    o_ss = other['session'].get('sessions', [])
+                    if is_full or any(ss.get('batch') == 'Full Class' for ss in o_ss):
+                        return False, None
+                    if any(ss.get('batch') in batch_names for ss in o_ss):
+                        return False, None
+            cur_rms = entry.get('room', [])
+            resolved_rms = []
+            local_rms = set()
+            for r_i, ss in enumerate(sub_sessions):
+                rm = cur_rms[r_i] if r_i < len(cur_rms) else None
+                rn_set = {normalize_room_identifier(str(rm.get(rf) or '')) for rf in ('_id', 'id', 'roomNumber', 'labName') if isinstance(rm, dict) and rm.get(rf)}
+                if not rn_set or (rn_set & local_rms) or (rn_set & busy_rooms):
+                    if ss.get('explicit_room_locked') or not request.labsConfig:
+                        return False, None
+                    req_cap = 60 if ss.get('batch') == 'Full Class' else 30
+                    cands = get_candidate_lab_rooms(ss['subject'], request.labsConfig, used_room_ids=(busy_rooms | local_rms), required_capacity=req_cap)
+                    if not cands and req_cap > 30:
+                        cands = get_candidate_lab_rooms(ss['subject'], request.labsConfig, used_room_ids=(busy_rooms | local_rms), required_capacity=30)
+                    if not cands:
+                        return False, None
+                    pk = cands[0]
+                    rm = {
+                        "_id": str(pk.get('_id') or pk.get('id') or ''),
+                        "labName": pk.get('labName') or pk.get('name') or 'Lab',
+                        "roomNumber": pk.get('labName') or pk.get('name') or 'Lab',
+                        "labType": pk.get('labType') or '',
+                        "capacity": pk.get('capacity', 30)
+                    }
+                    rn_set = {normalize_room_identifier(str(rm.get(rf) or '')) for rf in ('_id', 'id', 'roomNumber', 'labName') if rm.get(rf)}
+                local_rms.update(rn_set)
+                resolved_rms.append(rm)
+            return True, resolved_rms
+
+        for _ in range(3):
+            moved_any = False
+
+            # Step A: Pull non-project labs out of gap-causing, Saturday, or unnecessary afternoon slots
+            for d_name in div_names_7:
+                lab_cands = [
+                    e for e in individual
+                    if e['session'].get('division', 'DIV-A') == d_name
+                    and not e.get('fixed')
+                    and e['session'].get('type') == 'lab_group'
+                    and not _entry_is_project(e)
+                ]
+                for entry in lab_cands:
+                    orig_d, orig_s, orig_rms = entry['day'], entry['slot_idx'], entry.get('room')
+                    before_m = _div_metrics(individual, d_name)
+                    best_choice = None
+                    for cand_d in DAYS:
+                        for cand_s in valid_lab_start_indices:
+                            if cand_d == orig_d and cand_s == orig_s:
+                                continue
+                            ok, res_rms = _can_place_lab(entry, cand_d, cand_s, individual)
+                            if not ok:
+                                continue
+                            entry['day'], entry['slot_idx'], entry['room'] = cand_d, cand_s, res_rms
+                            after_m = _div_metrics(individual, d_name)
+                            entry['day'], entry['slot_idx'], entry['room'] = orig_d, orig_s, orig_rms
+                            if after_m[:3] < before_m[:3] or (after_m[:2] == before_m[:2] and after_m < before_m and (orig_d == 'Saturday' or orig_s >= 5)):
+                                if best_choice is None or after_m < best_choice[0]:
+                                    best_choice = (after_m, cand_d, cand_s, res_rms)
+                    if best_choice is not None:
+                        _, bd, bs, brms = best_choice
+                        entry['day'], entry['slot_idx'], entry['room'] = bd, bs, brms
+                        moved_any = True
+
+            # Step B: Relocate non-fixed 1-hr theories to fill morning gaps or eliminate unnecessary afternoon/Sat slots
+            for d_name in div_names_7:
+                theory_cands = sorted(
+                    [
+                        e for e in individual
+                        if e['session'].get('division', 'DIV-A') == d_name
+                        and not e.get('fixed')
+                        and e['session'].get('type') not in ('lab_group', 'elective_group')
+                        and not _entry_is_project(e)
+                        and e['session'].get('duration', 1) == 1
+                    ],
+                    key=lambda e: (-(1 if e['day'] == 'Saturday' else 0), -e['slot_idx'])
+                )
+                for entry in theory_cands:
+                    orig_d, orig_s = entry['day'], entry['slot_idx']
+                    before_m = _div_metrics(individual, d_name)
+                    before_dups = _day_sub_dups(individual, d_name)
+                    best_choice = None
+                    for cand_d in DAYS:
+                        day_allowed = [s for s in allowed_theory_indices if s in saturday_valid_indices] if cand_d == 'Saturday' else allowed_theory_indices
+                        for cand_s in day_allowed:
+                            if cand_d == orig_d and cand_s == orig_s:
+                                continue
+                            if not _is_theory_slot_free(individual, entry, cand_d, cand_s, allow_batch_lab_overlap=False):
+                                continue
+                            entry['day'], entry['slot_idx'] = cand_d, cand_s
+                            after_m = _div_metrics(individual, d_name)
+                            after_dups = _day_sub_dups(individual, d_name)
+                            entry['day'], entry['slot_idx'] = orig_d, orig_s
+                            # Allow subject duplicate on same day ONLY if it strictly reduces internal+leading gaps
+                            if after_dups > before_dups and (after_m[0] + after_m[1]) >= (before_m[0] + before_m[1]):
+                                continue
+                            cand_rank = (after_m[0] + after_m[1], after_dups, after_m)
+                            cur_rank = (before_m[0] + before_m[1], before_dups, before_m)
+                            if cand_rank < cur_rank:
+                                if best_choice is None or cand_rank < best_choice[0]:
+                                    best_choice = (cand_rank, cand_d, cand_s)
+                    if best_choice is not None:
+                        _, bd, bs = best_choice
+                        entry['day'], entry['slot_idx'] = bd, bs
+                        moved_any = True
+
+            # Step B2: If a Saturday or gap-causing evening lab could fit into a morning [ls, ls+1] blocked by just one non-fixed 1-hr theory, evacuate that theory if net gaps decrease
+            for d_name in div_names_7:
+                lab_sat_or_gap = [
+                    e for e in individual
+                    if e['session'].get('division', 'DIV-A') == d_name
+                    and not e.get('fixed')
+                    and e['session'].get('type') == 'lab_group'
+                    and (e['day'] == 'Saturday' or _count_div_day_gaps(individual, d_name, e['day']) > 0 or _count_div_day_leading_gaps(individual, d_name, e['day']) > 0)
+                ]
+                for lab_e in lab_sat_or_gap:
+                    cur_sum_gaps = _div_metrics(individual, d_name)[0] + _div_metrics(individual, d_name)[1]
+                    if cur_sum_gaps == 0:
+                        continue
+                    orig_ld, orig_ls, orig_lrms = lab_e['day'], lab_e['slot_idx'], lab_e.get('room')
+                    before_total_m = _div_metrics(individual, d_name)
+                    swapped = False
+                    for wd in DAYS[:-1]:
+                        for ls in [s for s in valid_lab_start_indices if s < 5]:
+                            blockers = [
+                                o for o in individual
+                                if o is not lab_e
+                                and o['session'].get('division', 'DIV-A') == d_name
+                                and o['day'] == wd
+                                and o['slot_idx'] in (ls, ls + 1)
+                            ]
+                            if len(blockers) != 1:
+                                continue
+                            blk = blockers[0]
+                            if blk.get('fixed') or blk['session'].get('type') in ('lab_group', 'elective_group') or _entry_is_project(blk) or blk['session'].get('duration', 1) != 1:
+                                continue
+                            orig_bd, orig_bs = blk['day'], blk['slot_idx']
+                            # Temporarily try every free theory slot for blk + placing lab_e at (wd, ls)
+                            for td in DAYS[:-1]:
+                                for ts in allowed_theory_indices:
+                                    if td == wd and ts in (ls, ls + 1):
+                                        continue
+                                    if not _is_theory_slot_free(individual, blk, td, ts, allow_batch_lab_overlap=False):
+                                        continue
+                                    blk['day'], blk['slot_idx'] = td, ts
+                                    ok_l, res_lrms = _can_place_lab(lab_e, wd, ls, individual)
+                                    if ok_l:
+                                        lab_e['day'], lab_e['slot_idx'], lab_e['room'] = wd, ls, res_lrms
+                                        after_total_m = _div_metrics(individual, d_name)
+                                        if (after_total_m[0] + after_total_m[1]) < (before_total_m[0] + before_total_m[1]):
+                                            swapped = True
+                                            moved_any = True
+                                            break
+                                        lab_e['day'], lab_e['slot_idx'], lab_e['room'] = orig_ld, orig_ls, orig_lrms
+                                    blk['day'], blk['slot_idx'] = orig_bd, orig_bs
+                                if swapped:
+                                    break
+                            if swapped:
+                                break
+                        if swapped:
+                            break
+
+            # Step C: Reposition Major Project strictly prioritizing zero division gaps first, then end-of-day
+            for d_name in div_names_7:
+                proj_cands = [
+                    e for e in individual
+                    if e['session'].get('division', 'DIV-A') == d_name
+                    and not e.get('fixed')
+                    and _entry_is_project(e)
+                ]
+                for entry in proj_cands:
+                    orig_d, orig_s, orig_rms = entry['day'], entry['slot_idx'], entry.get('room')
+                    dur = entry['session'].get('duration', 2)
+                    sess_type = entry['session'].get('type')
+                    cand_starts = valid_lab_start_indices if dur > 1 else allowed_theory_indices
+
+                    def _proj_rank(d_val, s_val):
+                        m = _div_metrics(individual, d_name)
+                        other_occ = set()
+                        for o in individual:
+                            if o is not entry and o['session'].get('division', 'DIV-A') == d_name and o['day'] == d_val:
+                                for off in range(o['session'].get('duration', 1)):
+                                    other_occ.add(o['slot_idx'] + off)
+                        cls_after = sum(1 for s in other_occ if s >= s_val + dur)
+                        no_prior = 0 if any(s < s_val for s in other_occ) else 1
+                        return (m[0] + m[1], cls_after, no_prior, 1 if d_val == 'Saturday' else 0, m[2], 1 if s_val >= 5 else 0, s_val)
+
+                    cur_rank = _proj_rank(orig_d, orig_s)
+                    best_choice = None
+                    for cand_d in DAYS:
+                        for cand_s in cand_starts:
+                            if cand_d == orig_d and cand_s == orig_s:
+                                continue
+                            if dur > 1 and sess_type == 'lab_group':
+                                ok, res_rms = _can_place_lab(entry, cand_d, cand_s, individual)
+                                if not ok:
+                                    continue
+                            else:
+                                if not _is_theory_slot_free(individual, entry, cand_d, cand_s, allow_batch_lab_overlap=False):
+                                    continue
+                                res_rms = orig_rms
+                            entry['day'], entry['slot_idx'] = cand_d, cand_s
+                            if res_rms is not None:
+                                entry['room'] = res_rms
+                            rank = _proj_rank(cand_d, cand_s)
+                            entry['day'], entry['slot_idx'], entry['room'] = orig_d, orig_s, orig_rms
+                            if rank < cur_rank:
+                                if best_choice is None or rank < best_choice[0]:
+                                    best_choice = (rank, cand_d, cand_s, res_rms)
+                    if best_choice is not None:
+                        _, bd, bs, brms = best_choice
+                        entry['day'], entry['slot_idx'] = bd, bs
+                        if brms is not None:
+                            entry['room'] = brms
+                        moved_any = True
+
+            if not moved_any:
+                break
         return individual
 
     # 2. Relocate any non-fixed theory sessions displaced by secured labs, then balance, place projects last & pack
@@ -3960,7 +4690,9 @@ def _generate_timetable_internal(request: GenerationRequest):
     if request.entryMode == "dynamic":
         best_individual = minimize_timetable_gaps(best_individual)
     best_individual = reposition_projects_to_last_periods(best_individual, require_no_src_gaps=True)
-    best_fitness = calculate_fitness(best_individual, request.teachers, request.facultyMaxWorkloads, global_start_idx, request.semester, req_start_time, in_mem_bookings)
+    if int(getattr(request, 'semester', 0) or 0) == 7 and getattr(request, 'program', 'UG') != 'PG':
+        best_individual = _optimize_sem7_ug_gaps(best_individual)
+    best_fitness = calculate_fitness(best_individual, request.teachers, request.facultyMaxWorkloads, global_start_idx, request.semester, req_start_time, in_mem_bookings, include_soft_prefs=False)
     lab_clash_detail = get_hard_lab_conflict_detail(best_individual, in_mem_bookings, request.semester, req_start_time)
     if lab_clash_detail:
         raise HTTPException(
@@ -4164,7 +4896,8 @@ def _generate_timetable_internal(request: GenerationRequest):
                     "subject": {
                         "_id": str(sub.get('_id') or sub.get('id')),
                         "subjectName": s_name,
-                        "subjectCode": s_code
+                        "subjectCode": s_code,
+                        "subjectCategory": sub.get('subjectCategory') or group_name
                     },
                     "faculty": [{"_id": str(t_obj.get('_id') or t_obj.get('id')), "name": t_obj.get('name')}] if t_obj else [],
                     "room": {"_id": str(r_obj.get('_id', '')), "roomNumber": r_obj.get('roomNumber')} if r_obj else None,

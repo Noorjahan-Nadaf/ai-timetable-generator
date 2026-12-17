@@ -163,9 +163,85 @@ const isCombinedElectivePair = (a, b, sameSemester = true) => {
   return Boolean(subA && subB && subA === subB && a.startTime === b.startTime && a.endTime === b.endTime);
 };
 
+const isOpenElectiveSubjectBackend = (subject) => {
+  if (!subject || typeof subject !== 'object') return false;
+  const cat = String(subject.subjectCategory || subject.category || '').trim().toLowerCase();
+  const code = String(subject.subjectCode || '').trim().toUpperCase();
+  const name = String(subject.subjectName || '').trim().toLowerCase();
+  return (
+    cat === 'open elective' ||
+    code.includes('UCSO') ||
+    code.includes('PCSO') ||
+    name.includes('open elective')
+  );
+};
+
+const isLockedDynamicSubjectBackend = (subject, semester, program = 'UG') => {
+  if (!subject || typeof subject !== 'object' || (program || 'UG') === 'PG') return false;
+  const sem = parseInt(semester || subject?.semester, 10);
+  if (!Number.isNaN(sem) && (sem < 1 || sem > 4)) return false;
+
+  const name = (subject.subjectName || '').toLowerCase();
+  const code = (subject.subjectCode || '').toLowerCase();
+  const dept = (subject.department || '').toLowerCase();
+  if (name.includes('physical education') || name.includes('yoga') || code.includes('pyk') || dept.includes('physical education')) {
+    return false;
+  }
+
+  const isMath =
+    name.includes('math') ||
+    name.includes('mats') ||
+    /^ma\d/i.test(code) ||
+    code.includes('mat') ||
+    code.includes('mac') ||
+    dept.includes('math');
+  const isChem =
+    name.includes('chemistry') ||
+    /\bchem/.test(name) ||
+    /\bche\b/.test(code) ||
+    /^2\d*che/i.test(code) ||
+    code.includes('chem') ||
+    code.includes('ches') ||
+    dept.includes('chemistry') ||
+    /\bchem/.test(dept);
+  const isPhys =
+    name.includes('physics') ||
+    (/\bphys/.test(name) && !name.includes('physical')) ||
+    code.includes('phy') ||
+    ((dept.includes('physics') || dept.includes('phys')) && !dept.includes('physical'));
+
+  return isMath || isChem || isPhys;
+};
+
+const collectLockedLabKeysBackend = (schedule, semester, program = 'UG') => {
+  const lockedKeys = new Set();
+  if (!Array.isArray(schedule) || (program || 'UG') === 'PG') return lockedKeys;
+  const sem = parseInt(semester, 10);
+  if (!Number.isNaN(sem) && (sem < 1 || sem > 4)) return lockedKeys;
+
+  const labsBySlot = new Map();
+  schedule.forEach((entry) => {
+    if (!entry || (entry.type !== 'lab' && !entry.batch)) return;
+    const key = `${entry.day}_${entry.startTime}`;
+    if (!labsBySlot.has(key)) labsBySlot.set(key, []);
+    labsBySlot.get(key).push(entry);
+  });
+
+  labsBySlot.forEach((entries) => {
+    if (entries.some((e) => isLockedDynamicSubjectBackend(e.subject, semester, program))) {
+      entries.forEach((e) => {
+        const sid = extractId(e.subject);
+        if (sid) lockedKeys.add(sid);
+      });
+    }
+  });
+  return lockedKeys;
+};
+
 /**
  * Validates a manual timetable edit against break timings, semester rules,
- * lab continuity, intra-division rules, and same-parity cross-timetable faculty/room overlaps.
+ * lab continuity, intra-division rules, locked dynamic subjects/labs,
+ * and same-parity cross-timetable faculty/room overlaps.
  */
 const validateTimetableEdit = ({
   schedule,
@@ -175,6 +251,7 @@ const validateTimetableEdit = ({
   currentTimetableId = null,
   currentDivisionName = '',
   otherTimetables = [],
+  existingSchedule = null,
 }) => {
   const conflicts = [];
   if (!Array.isArray(schedule)) {
@@ -198,6 +275,39 @@ const validateTimetableEdit = ({
       ? { name: 'Lunch Break (13:30-14:30)', start: toMinutes('13:30'), end: toMinutes('14:30') }
       : { name: 'Lunch Break (12:30-14:30)', start: toMinutes('12:30'), end: toMinutes('14:30') },
   ];
+
+  // 0. Enforce lock on Open Elective subjects and UG Sem 1-4 Dynamic Input subjects (Maths/Chem/Phys + partner labs)
+  if (Array.isArray(existingSchedule)) {
+    const canHaveDynamicSemLabs = (program || 'UG') !== 'PG' && semNum >= 1 && semNum <= 4;
+    const lockedLabKeys = canHaveDynamicSemLabs
+      ? collectLockedLabKeysBackend(existingSchedule, semNum, program)
+      : new Set();
+    const buildSig = (e) => `${extractId(e.subject) || ''}_${extractId(e.batch) || 'none'}_${e.day}_${e.startTime}_${e.endTime}`;
+    const incomingCounts = new Map();
+    schedule.forEach((e) => {
+      const sig = buildSig(e);
+      incomingCounts.set(sig, (incomingCounts.get(sig) || 0) + 1);
+    });
+
+    for (const orig of existingSchedule) {
+      const isLockedOrig =
+        isOpenElectiveSubjectBackend(orig.subject) ||
+        isLockedDynamicSubjectBackend(orig.subject, semNum, program) ||
+        (canHaveDynamicSemLabs && (orig.type === 'lab' || Boolean(orig.batch)) && lockedLabKeys.has(extractId(orig.subject)));
+      if (!isLockedOrig) continue;
+
+      const sig = buildSig(orig);
+      const count = incomingCounts.get(sig) || 0;
+      if (count <= 0) {
+        conflicts.push({
+          type: 'LOCKED_SUBJECT_MOVE',
+          message: `${resolveSubjectLabel(orig)} on ${orig.day} (${orig.startTime}-${orig.endTime}) is locked and cannot be moved or swapped in Edit mode.`,
+        });
+      } else {
+        incomingCounts.set(sig, count - 1);
+      }
+    }
+  }
 
   // 1. Validate each entry's day, time bounds, breaks, and 2-hour lab continuity
   for (let i = 0; i < schedule.length; i++) {

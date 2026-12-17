@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { FiMove, FiAlertCircle, FiX } from 'react-icons/fi';
+import { FiMove, FiAlertCircle, FiX, FiLock } from 'react-icons/fi';
 import {
   tryMoveFlatScheduleSlot,
-  extractBatchKey,
-  extractBatchLabel,
-  extractSubjectKey,
   isValidSlotForDay,
   isLabSession,
+  resolveTwoHourWindow,
+  getUniqueFacultyAndAssistantNames,
+  collectLockedLabSubjectKeys,
+  isFlatSlotLocked,
+  isOpenElectiveSubject,
+  buildLockedSlotMessage,
 } from '../utils/timetableDragUtils';
 
 const TimetableGrid = ({
@@ -82,14 +85,13 @@ const TimetableGrid = ({
     return span > 0 ? span : 1;
   };
 
-  // Extract unique subjects for the bottom table
+  // Extract unique subjects for the bottom table (including all selected lab assistants)
   const uniqueSubjectsMap = new Map();
   schedule.forEach(session => {
     if (!session.subject) return;
     const code = session.subject.subjectCode || 'TBD';
-    const facNames = Array.isArray(session.faculty) 
-      ? session.faculty.map(f => f?.name || 'Unknown').join(' & ') 
-      : session.faculty?.name || 'TBD';
+    const personNames = getUniqueFacultyAndAssistantNames(session);
+    const facNames = personNames.length > 0 ? personNames.join(' & ') : 'TBD';
 
     if (!uniqueSubjectsMap.has(code)) {
       uniqueSubjectsMap.set(code, {
@@ -120,6 +122,8 @@ const TimetableGrid = ({
   ) : null;
 
   const divisionName = timetable?.division?.divisionName || timetable?.roomAllocations?.divisionName || '';
+  const timetableProgram = timetable?.program || timetable?.division?.program || 'UG';
+  const lockedLabKeys = collectLockedLabSubjectKeys(schedule || [], timetable?.semester, timetableProgram);
 
   const evaluateDrop = (sourceObj, targetDay, targetStartTime) => {
     return tryMoveFlatScheduleSlot({
@@ -127,6 +131,7 @@ const TimetableGrid = ({
       source: sourceObj,
       target: { day: targetDay, startTime: targetStartTime },
       semester: timetable?.semester,
+      program: timetableProgram,
       is8amStart,
       has1230Slot,
       currentTimetableId: timetable?._id,
@@ -155,34 +160,26 @@ const TimetableGrid = ({
     }
 
     setDragError(null);
-    setMoveFeedback(res.swapped ? `Swapped slots with ${targetDay} ${formatTime(targetStartTime)}` : `Moved class to ${targetDay} ${formatTime(targetStartTime)}`);
+    const swapMsg =
+      res.swapMode === 'lab_theory_swap' || res.swapMode === 'theory_lab_swap'
+        ? `Swapped combined lab block and theory slots between ${sourceObj.day} and ${targetDay}`
+        : res.swapped
+          ? `Swapped slots with ${targetDay} ${formatTime(targetStartTime)}`
+          : `Moved class to ${targetDay} ${formatTime(targetStartTime)}`;
+    setMoveFeedback(swapMsg);
     if (onScheduleChange) {
       onScheduleChange(res.schedule);
     }
   };
 
-  const handleSlotDragStart = (e, day, startTime, isLab) => {
+  const handleSlotDragStart = (e, day, startTime, isLab, isLockedSlot = false, firstLockedSession = null) => {
     if (!isEditing) return;
-    const payload = { day, startTime, isLab };
-    setDragSource(payload);
-    setDragError(null);
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', JSON.stringify(payload));
+    if (isLockedSlot) {
+      e.preventDefault();
+      setDragError(buildLockedSlotMessage(firstLockedSession || 'This subject'));
+      return;
     }
-  };
-
-  const handleBatchDragStart = (e, day, startTime, session) => {
-    if (!isEditing) return;
-    e.stopPropagation();
-    const payload = {
-      day,
-      startTime,
-      isLab: true,
-      batchKey: extractBatchKey(session),
-      batchName: extractBatchLabel(session),
-      subjectKey: extractSubjectKey(session),
-    };
+    const payload = { day, startTime, isLab };
     setDragSource(payload);
     setDragError(null);
     if (e.dataTransfer) {
@@ -222,7 +219,7 @@ const TimetableGrid = ({
     setHoverValidation(null);
   };
 
-  const handleCellClickInEdit = (day, startTime, sessionsInCell, isLab) => {
+  const handleCellClickInEdit = (day, startTime, sessionsInCell, isLab, isLockedSlot = false) => {
     if (!isEditing) return;
     if (dragSource) {
       if (dragSource.day === day && dragSource.startTime === startTime) {
@@ -232,6 +229,10 @@ const TimetableGrid = ({
         return;
       }
       executeMove(dragSource, day, startTime);
+      return;
+    }
+    if (isLockedSlot) {
+      setDragError(buildLockedSlotMessage(sessionsInCell?.[0] || 'This subject'));
       return;
     }
     if (sessionsInCell && sessionsInCell.length > 0) {
@@ -249,7 +250,7 @@ const TimetableGrid = ({
             <div className="flex items-center gap-2 font-semibold">
               <FiMove className="text-amber-700 shrink-0" />
               <span>
-                <strong>Edit Mode:</strong> Drag and drop any class or lab block (or drag individual batch cards inside a multi-batch lab) onto an empty or swappable slot. You can also click a class, then click a destination slot.
+                <strong>Edit Mode:</strong> Drag and drop any class or combined parallel lab block onto an empty slot, another lab, or theory slots to move or swap. You can also click a class, then click a destination slot. Mathematics, Chemistry, Physics, and associated labs remain locked.
               </span>
             </div>
             {dragSource ? (
@@ -379,28 +380,37 @@ const TimetableGrid = ({
                   }
 
                   const sessions = getSessions(day, slot.start);
-                  const isHovered = isEditing && hoverTarget?.day === day && hoverTarget?.startTime === slot.start;
-                  const isSelectedSource = isEditing && dragSource?.day === day && dragSource?.startTime === slot.start && !dragSource?.batchKey && !dragSource?.batchName;
+                  const hoveredWin = isEditing && dragSource?.isLab && hoverTarget?.day === day
+                    ? resolveTwoHourWindow(hoverTarget.day, hoverTarget.startTime, is8amStart)
+                    : null;
+                  const isHovered = isEditing && (
+                    (hoverTarget?.day === day && hoverTarget?.startTime === slot.start) ||
+                    Boolean(hoveredWin && (hoveredWin.start === slot.start || hoveredWin.second === slot.start))
+                  );
+                  const isSelectedSource = isEditing && dragSource?.day === day && dragSource?.startTime === slot.start;
                   const canDragHere = isEditing && dragSource;
                   const slotCheckEmpty = canDragHere && !isHovered
-                    ? isValidSlotForDay({
-                        day,
-                        startTime: slot.start,
-                        isLab: Boolean(dragSource.isLab),
-                        is8amStart,
-                        has1230Slot,
-                      }).valid
+                    ? (dragSource.isLab
+                        ? Boolean(resolveTwoHourWindow(day, slot.start, is8amStart))
+                        : isValidSlotForDay({
+                            day,
+                            startTime: slot.start,
+                            isLab: false,
+                            is8amStart,
+                            has1230Slot,
+                          }).valid)
                     : false;
 
                   if (sessions.length > 0) {
                     const span = getSlotSpan(sessions[0]);
                     skipSlots[day] = span - 1;
                     
-                    const isLabGroup = sessions.length > 1 || sessions.some(session =>
-                      isLabSession(session) ||
+                    const isLabBlock = span > 1 || sessions.some(isLabSession);
+                    const isLabGroup = isLabBlock || sessions.length > 1 || sessions.some(session =>
                       session.subject?.subjectType === 'lab' ||
                       (session.subject?.practicalHours || 0) > 0
                     );
+                    const isLockedSlot = isFlatSlotLocked(sessions, timetable?.semester, timetableProgram, lockedLabKeys);
 
                     let cellEditClass = 'hover:bg-blue-50';
                     if (isEditing) {
@@ -410,6 +420,8 @@ const TimetableGrid = ({
                         cellEditClass = hoverValidation.valid
                           ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/80 cursor-copy'
                           : 'ring-2 ring-inset ring-red-500 bg-red-50/80 cursor-not-allowed';
+                      } else if (isLockedSlot) {
+                        cellEditClass = 'bg-slate-50/90 cursor-not-allowed';
                       } else {
                         cellEditClass = 'cursor-grab hover:bg-indigo-50/50 hover:ring-1 hover:ring-inset hover:ring-indigo-300';
                       }
@@ -419,19 +431,32 @@ const TimetableGrid = ({
                       <td 
                         key={slotIndex} 
                         colSpan={span} 
-                        draggable={isEditing}
-                        onDragStart={(e) => handleSlotDragStart(e, day, slot.start, isLabGroup)}
+                        draggable={isEditing && !isLockedSlot}
+                        onDragStart={(e) => handleSlotDragStart(e, day, slot.start, isLabBlock, isLockedSlot, sessions[0])}
                         onDragOver={(e) => handleCellDragOver(e, day, slot.start)}
                         onDrop={(e) => handleCellDrop(e, day, slot.start)}
                         onDragEnd={handleCellDragEnd}
-                        onClick={() => handleCellClickInEdit(day, slot.start, sessions, isLabGroup)}
+                        onClick={() => handleCellClickInEdit(day, slot.start, sessions, isLabBlock, isLockedSlot)}
                         className={`border border-gray-400 p-2 text-center align-middle transition-all relative ${cellEditClass}`}
                       >
                         {isEditing && (
                           <div className="flex justify-end mb-0.5 print:hidden">
-                            <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-indigo-500 bg-indigo-50/80 px-1 py-0.2 rounded">
-                              <FiMove className="w-2.5 h-2.5" />
-                            </span>
+                            {isLockedSlot ? (
+                              <span
+                                className="inline-flex items-center gap-0.5 text-[9px] font-bold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded"
+                                title={
+                                  sessions.some((s) => isOpenElectiveSubject(s?.subject, s?.groupName))
+                                    ? 'Open Elective — Locked from moving or swapping'
+                                    : 'Configured via Dynamic Input — Locked from moving or swapping'
+                                }
+                              >
+                                <FiLock className="w-2.5 h-2.5" /> Locked
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-indigo-500 bg-indigo-50/80 px-1 py-0.2 rounded">
+                                <FiMove className="w-2.5 h-2.5" />
+                              </span>
+                            )}
                           </div>
                         )}
                         <div className="flex flex-col items-center justify-center gap-1.5 text-xs p-1">
@@ -441,21 +466,13 @@ const TimetableGrid = ({
                                 const code = s.subject?.subjectCode || s.subject?.subjectName || '';
                                 const bName = s.batch?.batchName;
                                 const roomName = s.labRoom?.labName || s.room?.labName || s.room?.roomNumber || 'Lab';
-                                const facList = Array.isArray(s.faculty)
-                                  ? s.faculty.map(f => f?.name || f?.toString()).join(', ')
-                                  : (s.faculty?.name || 'Faculty TBD');
-                                const multiBatch = sessions.length > 1;
-                                const isThisBatchDragged = isEditing && dragSource?.day === day && dragSource?.startTime === slot.start && dragSource?.batchName && dragSource.batchName === bName;
+                                const allNames = getUniqueFacultyAndAssistantNames(s);
+                                const facList = allNames.length > 0 ? allNames.join(', ') : 'Faculty TBD';
 
                                 return (
                                   <div
                                     key={sIdx}
-                                    draggable={isEditing && multiBatch}
-                                    onDragStart={isEditing && multiBatch ? (e) => handleBatchDragStart(e, day, slot.start, s) : undefined}
-                                    onDragEnd={isEditing && multiBatch ? handleCellDragEnd : undefined}
-                                    className={`bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs transition-all ${
-                                      isEditing && multiBatch ? 'cursor-grab hover:border-indigo-400 hover:shadow-sm' : ''
-                                    } ${isThisBatchDragged ? 'opacity-50 ring-2 ring-indigo-500' : ''}`}
+                                    className="bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs transition-all"
                                   >
                                     <div className="font-extrabold text-indigo-900 flex items-center gap-1">
                                       <span>{s.subject?.subjectName || code}</span>

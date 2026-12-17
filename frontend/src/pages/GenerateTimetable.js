@@ -4,13 +4,18 @@ import {
   FiCpu, FiCheckCircle, FiZap, FiSettings,
   FiRefreshCw, FiUsers, FiClock,
   FiBookOpen, FiDownload, FiAlertTriangle, FiUpload,
-  FiEdit3, FiCheck, FiX, FiMove, FiAlertCircle
+  FiEdit3, FiCheck, FiX, FiMove, FiAlertCircle, FiLock
 } from 'react-icons/fi';
 import {
   tryMoveGeneratorCell,
   buildComparableTimetablesFromPreview,
   isValidSlotForDay,
-  extractId as extractDragId,
+  isLabSession,
+  resolveTwoHourWindow,
+  getUniqueFacultyAndAssistantNames,
+  collectLockedLabKeysFromMatrix,
+  isMatrixCellLocked,
+  buildLockedSlotMessage,
 } from '../utils/timetableDragUtils';
 import Select from 'react-select';
 import { jsPDF } from 'jspdf';
@@ -1460,6 +1465,31 @@ const GenerateTimetable = () => {
     });
   };
 
+  const handleLabAssistantCountChange = (divName, subjectId, index, newCount, batchName) => {
+    const count = Math.max(1, Math.min(5, parseInt(newCount, 10) || 2));
+    setFixedTimings(prev => {
+      const updated = { ...prev };
+      updated[divName] = { ...(updated[divName] || {}) };
+      const current = getFixedTimingSlots(updated, divName, subjectId);
+      const newArr = [...current];
+      for (let idx = 0; idx <= index; idx++) {
+        if (!newArr[idx] || typeof newArr[idx] !== 'object') {
+          newArr[idx] = { day: '', time: '' };
+        }
+      }
+      const existingAssistants = Array.isArray(newArr[index].labAssistants) ? newArr[index].labAssistants : [];
+      const resizedAssistants = Array.from({ length: count }, (_, i) => existingAssistants[i] || '');
+      newArr[index] = {
+        ...newArr[index],
+        ...(batchName ? { batch: batchName } : {}),
+        labAssistantCount: count,
+        labAssistants: resizedAssistants,
+      };
+      updated[divName][subjectId] = newArr;
+      return updated;
+    });
+  };
+
   const checkManualSlotClash = (divName, subId, slotIndex) => {
     const currentSlot = fixedTimings[divName]?.[subId]?.[slotIndex];
     if (!currentSlot?.day || !currentSlot?.time || currentSlot.day === 'N/A' || currentSlot.time === 'N/A') return null;
@@ -2309,9 +2339,12 @@ const GenerateTimetable = () => {
   };
 
   const getFacultyGrid = (facultyId) => {
-    const sessions = getAllSessions().filter(s =>
-      (s.faculty || []).some(f => f?._id === facultyId)
-    );
+    const sessions = getAllSessions().filter(s => {
+      const matchesFac = (s.faculty || []).some(f => f?._id === facultyId);
+      const matchesLabFac = s.labFaculty?._id === facultyId || s.labFaculty === facultyId;
+      const matchesLabAsst = (s.labAssistants || []).some(a => (a?._id || a) === facultyId);
+      return matchesFac || matchesLabFac || matchesLabAsst;
+    });
     const grid = {
       Monday: {}, Tuesday: {}, Wednesday: {}, Thursday: {}, Friday: {}, Saturday: {}
     };
@@ -2453,27 +2486,47 @@ const GenerateTimetable = () => {
      });
   };
 
-  const getLabAssistantOptions = (roleIndex, divName, subjectId, explicitLabAsst1Id = null, explicitLabAsst2Id = null) => {
+  const getLabAssistantOptions = (roleIndex, divName, subjectId, explicitLabAsst1IdOrArray = null, explicitLabAsst2Id = null) => {
     const sub = subjects.find(s => s._id === subjectId);
     if (!sub) return [];
 
     const requiredHours = sub.practicalHours || (isMinorProject1Subject(sub, config.semester, program || 'UG') ? 2 : 0);
 
     const theorySub = findCorrespondingTheorySubject(sub, subjects);
-    const resolvedAsst1Id = (theorySub ? (facultyMapping[divName]?.[theorySub._id]?.theory) : null) || explicitLabAsst1Id || null;
-    const resolvedAsst2Id = (explicitLabAsst2Id !== null && explicitLabAsst2Id !== undefined)
-      ? explicitLabAsst2Id
-      : (facultyMapping[divName]?.[subjectId]?.lab?.[1] || null);
+    const autoTheoryTeacherId = (!isManualLabAssistant1Subject(sub) && theorySub)
+      ? (facultyMapping[divName]?.[theorySub._id]?.theory || null)
+      : (!isManualLabAssistant1Subject(sub) ? (facultyMapping[divName]?.[subjectId]?.theory || null) : null);
 
-    const selectedId = roleIndex === 1
-      ? ((explicitLabAsst1Id !== null && explicitLabAsst1Id !== undefined)
-          ? explicitLabAsst1Id
-          : (facultyMapping[divName]?.[subjectId]?.lab?.[0] || null))
-      : resolvedAsst2Id;
+    const assistantsArray = Array.isArray(explicitLabAsst1IdOrArray)
+      ? explicitLabAsst1IdOrArray
+      : [
+          (explicitLabAsst1IdOrArray !== null && explicitLabAsst1IdOrArray !== undefined)
+            ? explicitLabAsst1IdOrArray
+            : (facultyMapping[divName]?.[subjectId]?.lab?.[0] || ''),
+          (explicitLabAsst2Id !== null && explicitLabAsst2Id !== undefined)
+            ? explicitLabAsst2Id
+            : (facultyMapping[divName]?.[subjectId]?.lab?.[1] || '')
+        ];
 
-    const excludeId = roleIndex === 1 ? resolvedAsst2Id : resolvedAsst1Id;
-    const excludeObj = excludeId ? faculties.find(fac => fac._id === excludeId) : null;
-    const excludeNormName = excludeObj ? (excludeObj.name || '').trim().toLowerCase() : null;
+    const selectedId = assistantsArray[roleIndex - 1] || null;
+
+    const excludeIds = new Set();
+    const excludeNormNames = new Set();
+    const addExclusion = (tid) => {
+      if (!tid) return;
+      excludeIds.add(String(tid));
+      const obj = faculties.find(fac => fac._id === tid);
+      if (obj?.name) excludeNormNames.add(obj.name.trim().toLowerCase());
+    };
+
+    if (roleIndex > 1 && autoTheoryTeacherId) {
+      addExclusion(autoTheoryTeacherId);
+    }
+    assistantsArray.forEach((aid, idx) => {
+      if (idx + 1 !== roleIndex && aid) {
+        addExclusion(aid);
+      }
+    });
 
     const rankingInfo = historicalRankings[subjectId];
     const hasHistorical = rankingInfo && rankingInfo.hasHistoricalRecords && Array.isArray(rankingInfo.rankings) && rankingInfo.rankings.length > 0;
@@ -2484,9 +2537,9 @@ const GenerateTimetable = () => {
 
     const isExcludedAssistant = (f) => {
       if (!f) return true;
-      if (excludeId && f._id === excludeId) return true;
+      if (excludeIds.has(String(f._id))) return true;
       const normName = (f.name || '').trim().toLowerCase();
-      return Boolean(excludeNormName && normName === excludeNormName);
+      return Boolean(normName && excludeNormNames.has(normName));
     };
 
     const buildOption = (f, hasExperience, count = 0) => {
@@ -2808,6 +2861,7 @@ const GenerateTimetable = () => {
       source: sourceObj,
       target: { day: targetDay, startTime: targetTime },
       semester: previewSemester,
+      program: program || 'UG',
       is8amStart,
       has1230Slot: divHas1230,
       divKey: divId,
@@ -2843,7 +2897,13 @@ const GenerateTimetable = () => {
     }
 
     setPreviewEditError(null);
-    setPreviewEditFeedback(moveRes.swapped ? `Swapped with ${targetDay} ${targetTime}` : `Moved to ${targetDay} ${targetTime}`);
+    const feedbackMsg =
+      moveRes.swapMode === 'lab_theory_swap' || moveRes.swapMode === 'theory_lab_swap'
+        ? `Swapped combined lab block and theory slots (${sourceObj.day} ↔ ${targetDay})`
+        : moveRes.swapped
+          ? `Swapped with ${targetDay} ${targetTime}`
+          : `Moved to ${targetDay} ${targetTime}`;
+    setPreviewEditFeedback(feedbackMsg);
 
     setBySemesterResults((prev) => {
       if (!prev || !prev[previewSemester]) return prev;
@@ -2932,16 +2992,14 @@ const GenerateTimetable = () => {
         </div>
       )}
 
-      {/* Lab Assistant Selection Modal (supports both Lab Assistant 1 & Lab Assistant 2) */}
+      {/* Lab Assistant Selection Modal (supports Lab Assistant 1, 2, 3, 4, ...) */}
       {labAsstModal && (() => {
-        const isAsst1 = labAsstModal.roleIndex === 1;
-        const currentSelectedId = isAsst1 ? labAsstModal.labAsst1Id : labAsstModal.labAsst2Id;
+        const currentSelectedId = labAsstModal.currentAssistants?.[labAsstModal.roleIndex - 1] || '';
         const modalOptions = getLabAssistantOptions(
           labAsstModal.roleIndex,
           labAsstModal.divName,
           labAsstModal.subjectId,
-          labAsstModal.labAsst1Id,
-          labAsstModal.labAsst2Id
+          labAsstModal.currentAssistants || ['', '']
         );
         const searchTerm = labAsstSearch.trim().toLowerCase();
         const filteredOptions = searchTerm
@@ -3009,14 +3067,14 @@ const GenerateTimetable = () => {
                         type="button"
                         disabled={opt.isDisabled}
                         onClick={() => {
-                          const assistants = [...(labAsstModal.currentAssistants || ['', ''])];
-                          if (isAsst1) {
-                            assistants[0] = opt.value;
-                            if (assistants[1] === opt.value) assistants[1] = '';
-                          } else {
-                            assistants[1] = opt.value;
-                            if (assistants[0] === opt.value) assistants[0] = '';
+                          const targetLen = Math.max(labAsstModal.assistantCount || 2, labAsstModal.roleIndex, (labAsstModal.currentAssistants || []).length);
+                          const assistants = Array.from({ length: targetLen }, (_, idx) => labAsstModal.currentAssistants?.[idx] || '');
+                          for (let i = 0; i < assistants.length; i++) {
+                            if (i !== labAsstModal.roleIndex - 1 && assistants[i] === opt.value) {
+                              assistants[i] = '';
+                            }
                           }
+                          assistants[labAsstModal.roleIndex - 1] = opt.value;
                           handleFixedTimingChange(
                             labAsstModal.divName,
                             labAsstModal.subjectId,
@@ -3077,7 +3135,8 @@ const GenerateTimetable = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      const assistants = [...(labAsstModal.currentAssistants || ['', ''])];
+                      const targetLen = Math.max(labAsstModal.assistantCount || 2, labAsstModal.roleIndex, (labAsstModal.currentAssistants || []).length);
+                      const assistants = Array.from({ length: targetLen }, (_, idx) => labAsstModal.currentAssistants?.[idx] || '');
                       assistants[labAsstModal.roleIndex - 1] = '';
                       handleFixedTimingChange(
                         labAsstModal.divName,
@@ -3951,7 +4010,7 @@ const GenerateTimetable = () => {
                   <div className="flex items-center gap-2">
                     <FiMove className="text-amber-700 shrink-0" />
                     <span>
-                      <strong>Edit Mode Active:</strong> Drag any class or lab slot (or drag individual batch cards inside parallel labs) to an empty or swappable slot. Click a slot then click a target slot as an alternative.
+                      <strong>Edit Mode Active:</strong> Drag any class or combined parallel lab block onto an empty slot, another lab, or theory slots to move or swap cleanly. Click a slot then click a target slot as an alternative. Mathematics, Chemistry, Physics, and associated labs remain locked.
                     </span>
                   </div>
                   {previewDragSource && (
@@ -4059,6 +4118,7 @@ const GenerateTimetable = () => {
                         const divHas0800 = Object.values(division.days || {}).some(dayObj => dayObj && dayObj["08:00"] && dayObj["08:00"].type !== "busy");
                         const effectiveDivStartTime = division.collegeStartTime || allStartTimes[previewSemester] || (previewSemester === parseInt(config.semester) ? startTime : getDefaultStartTime(previewSemester));
                         const is8amStart = effectiveDivStartTime === '08:00' || divHas0800;
+                        const divLockedLabKeys = collectLockedLabKeysFromMatrix(division, previewSemester, program || 'UG');
 
                         return (
                           <>
@@ -4187,17 +4247,25 @@ const GenerateTimetable = () => {
                                     
                                     if (cell?.type === 'busy') return null;
 
-                                    const isHoveredCell = isPreviewEditing && previewHoverTarget?.divId === divId && previewHoverTarget?.day === day && previewHoverTarget?.time === slot.time;
-                                    const isSelectedCell = isPreviewEditing && previewDragSource?.divId === divId && previewDragSource?.day === day && previewDragSource?.time === slot.time && !previewDragSource?.batchName && !previewDragSource?.batchKey;
+                                    const hoveredWin = isPreviewEditing && previewDragSource?.divId === divId && previewDragSource?.isLab && previewHoverTarget?.divId === divId && previewHoverTarget?.day === day
+                                      ? resolveTwoHourWindow(previewHoverTarget.day, previewHoverTarget.time, is8amStart)
+                                      : null;
+                                    const isHoveredCell = isPreviewEditing && (
+                                      (previewHoverTarget?.divId === divId && previewHoverTarget?.day === day && previewHoverTarget?.time === slot.time) ||
+                                      Boolean(hoveredWin && (hoveredWin.start === slot.time || hoveredWin.second === slot.time))
+                                    );
+                                    const isSelectedCell = isPreviewEditing && previewDragSource?.divId === divId && previewDragSource?.day === day && previewDragSource?.time === slot.time;
                                     const canDropActive = isPreviewEditing && previewDragSource && previewDragSource.divId === divId;
                                     const slotAllowedEmpty = canDropActive && !isHoveredCell
-                                      ? isValidSlotForDay({
-                                          day,
-                                          startTime: slot.time,
-                                          isLab: Boolean(previewDragSource.isLab),
-                                          is8amStart,
-                                          has1230Slot: divHas1230,
-                                        }).valid
+                                      ? (previewDragSource.isLab
+                                          ? Boolean(resolveTwoHourWindow(day, slot.time, is8amStart))
+                                          : isValidSlotForDay({
+                                              day,
+                                              startTime: slot.time,
+                                              isLab: false,
+                                              is8amStart,
+                                              has1230Slot: divHas1230,
+                                            }).valid)
                                       : false;
 
                                     const onEmptyDragOver = (e) => {
@@ -4260,18 +4328,21 @@ const GenerateTimetable = () => {
                                     }
 
                                     const isLab = cell.type === 'lab';
-                                    const colSpan = isLab ? 2 : 1;
-                                    if (isLab) skipNext = true;
+                                    const isTwoHourBlock = isLab || isLabSession(cell);
+                                    const colSpan = isTwoHourBlock ? 2 : 1;
+                                    if (isTwoHourBlock) skipNext = true;
                                     
                                     const facNames = isLab
-                                      ? (cell.batches || [])
-                                        .flatMap(batch => batch.faculty || [])
-                                        .map(f => f?.name)
-                                        .filter(Boolean)
-                                        .join(' / ')
-                                      : Array.isArray(cell.faculty)
-                                        ? cell.faculty.filter(f=>f).map(f => f.name || '').join(' / ')
-                                        : (cell.faculty?.name || '');
+                                      ? (() => {
+                                          if (Array.isArray(cell.batches) && cell.batches.length > 0) {
+                                            return cell.batches
+                                              .flatMap(batch => getUniqueFacultyAndAssistantNames(batch))
+                                              .filter(Boolean)
+                                              .join(' / ');
+                                          }
+                                          return getUniqueFacultyAndAssistantNames(cell).join(' / ');
+                                        })()
+                                      : getUniqueFacultyAndAssistantNames(cell).join(' / ');
                                     const roomString = Array.isArray(cell.room)
                                       ? cell.room.filter(Boolean).map(r => r.labName || r.roomNumber || '').join(' / ')
                                       : (cell.room?.labName || cell.room?.roomNumber || '').replace('R', '');
@@ -4285,6 +4356,8 @@ const GenerateTimetable = () => {
                                           .join(" / ")
                                       : (cell.displayLabel || (cell.batch?.batchName ? `${cell.subject?.subjectCode || ""} (${cell.batch.batchName})` : cell.subject?.subjectCode || ""));
 
+                                    const isLockedCell = isMatrixCellLocked(cell, previewSemester, program || 'UG', divLockedLabKeys);
+
                                     let filledClass = isLab ? 'bg-indigo-50' : 'bg-white';
                                     if (isPreviewEditing) {
                                       if (isSelectedCell) {
@@ -4293,6 +4366,8 @@ const GenerateTimetable = () => {
                                         filledClass = previewHoverValidation.valid
                                           ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/80 cursor-copy'
                                           : 'ring-2 ring-inset ring-red-500 bg-red-50/80 cursor-not-allowed';
+                                      } else if (isLockedCell) {
+                                        filledClass = `${isLab ? 'bg-indigo-50/70' : 'bg-slate-50/90'} cursor-not-allowed`;
                                       } else {
                                         filledClass = `${isLab ? 'bg-indigo-50' : 'bg-white'} cursor-grab hover:ring-1 hover:ring-inset hover:ring-indigo-400`;
                                       }
@@ -4302,10 +4377,15 @@ const GenerateTimetable = () => {
                                       <td
                                         key={index}
                                         colSpan={colSpan}
-                                        draggable={isPreviewEditing}
+                                        draggable={isPreviewEditing && !isLockedCell}
                                         onDragStart={(e) => {
                                           if (!isPreviewEditing) return;
-                                          const payload = { divId, day, startTime: slot.time, time: slot.time, isLab };
+                                          if (isLockedCell) {
+                                            e.preventDefault();
+                                            setPreviewEditError(buildLockedSlotMessage(cell || 'This subject'));
+                                            return;
+                                          }
+                                          const payload = { divId, day, startTime: slot.time, time: slot.time, isLab: isTwoHourBlock };
                                           setPreviewDragSource(payload);
                                           setPreviewEditError(null);
                                           if (e.dataTransfer) {
@@ -4324,8 +4404,10 @@ const GenerateTimetable = () => {
                                           if (!isPreviewEditing) return;
                                           if (previewDragSource) {
                                             commitPreviewMove(divId, division, is8amStart, divHas1230, previewDragSource, day, slot.time);
+                                          } else if (isLockedCell) {
+                                            setPreviewEditError(buildLockedSlotMessage(cell || 'This subject'));
                                           } else {
-                                            setPreviewDragSource({ divId, day, startTime: slot.time, time: slot.time, isLab });
+                                            setPreviewDragSource({ divId, day, startTime: slot.time, time: slot.time, isLab: isTwoHourBlock });
                                             setPreviewEditError(null);
                                           }
                                         }}
@@ -4333,9 +4415,22 @@ const GenerateTimetable = () => {
                                       >
                                         {isPreviewEditing && (
                                           <div className="flex justify-end mb-0.5 print:hidden">
-                                            <span className="inline-flex items-center text-[9px] text-indigo-500 bg-indigo-50/80 px-1 rounded">
-                                              <FiMove className="w-2.5 h-2.5" />
-                                            </span>
+                                            {isLockedCell ? (
+                                              <span
+                                                className="inline-flex items-center gap-0.5 text-[9px] font-bold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded"
+                                                title={
+                                                  isOpenElectiveSubject(cell?.subject) || String(cell?.groupName || '').trim().toLowerCase() === 'open elective'
+                                                    ? 'Open Elective — Locked from moving or swapping'
+                                                    : 'Configured via Dynamic Input — Locked from moving or swapping'
+                                                }
+                                              >
+                                                <FiLock className="w-2.5 h-2.5" /> Locked
+                                              </span>
+                                            ) : (
+                                              <span className="inline-flex items-center text-[9px] text-indigo-500 bg-indigo-50/80 px-1 rounded">
+                                                <FiMove className="w-2.5 h-2.5" />
+                                              </span>
+                                            )}
                                           </div>
                                         )}
                                         {isLab && cell.subject?.subjectName && (
@@ -4345,49 +4440,6 @@ const GenerateTimetable = () => {
                                           {isLab ? labBatchLabel : (cell.subject?.subjectCode || '')}
                                           {roomString ? ` (${isLab ? roomString : `R N ${roomString}`})` : ''}
                                         </div>
-                                        {isPreviewEditing && isLab && Array.isArray(cell.batches) && cell.batches.length > 1 && (
-                                          <div className="flex flex-wrap justify-center gap-1 mt-1 print:hidden">
-                                            {cell.batches.map((b, bIdx) => {
-                                              const bCode = b.subject?.subjectCode || b.subject?.subjectName || 'Lab';
-                                              const bLabel = b.batchName || `B${bIdx + 1}`;
-                                              const bDragging = previewDragSource?.divId === divId && previewDragSource?.day === day && previewDragSource?.time === slot.time && previewDragSource?.batchName === bLabel;
-                                              return (
-                                                <span
-                                                  key={bIdx}
-                                                  draggable
-                                                  onDragStart={(e) => {
-                                                    e.stopPropagation();
-                                                    const bPayload = {
-                                                      divId,
-                                                      day,
-                                                      startTime: slot.time,
-                                                      time: slot.time,
-                                                      isLab: true,
-                                                      batchKey: extractDragId(b.batch) || bLabel,
-                                                      batchName: bLabel,
-                                                      subjectKey: extractDragId(b.subject) || b.subject?.subjectCode || b.subject?.subjectName,
-                                                    };
-                                                    setPreviewDragSource(bPayload);
-                                                    setPreviewEditError(null);
-                                                    if (e.dataTransfer) {
-                                                      e.dataTransfer.effectAllowed = 'move';
-                                                      e.dataTransfer.setData('text/plain', JSON.stringify(bPayload));
-                                                    }
-                                                  }}
-                                                  onDragEnd={() => {
-                                                    setPreviewDragSource(null);
-                                                    setPreviewHoverTarget(null);
-                                                    setPreviewHoverValidation(null);
-                                                  }}
-                                                  title={`Drag only Batch ${bLabel}`}
-                                                  className={`px-1.5 py-0.5 text-[9px] font-bold rounded border border-indigo-300 bg-white text-indigo-800 cursor-grab hover:bg-indigo-100 ${bDragging ? 'opacity-50 ring-2 ring-indigo-500' : ''}`}
-                                                >
-                                                  {bLabel}: {bCode}
-                                                </span>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
                                         {isLab && cell.pairLabel && (
                                           <div className="text-[9px] font-bold text-indigo-700">Batches: {cell.pairLabel}</div>
                                         )}
@@ -4446,6 +4498,14 @@ const GenerateTimetable = () => {
                                     }
                                   });
                                 }
+                                const rawSchedForDiv = currentData?.rawSchedules?.[divId] || currentData?.rawSchedules?.[division.divisionName] || [];
+                                rawSchedForDiv
+                                  .filter(entry => String(entry?.subject?._id || entry?.subject) === String(sub._id))
+                                  .forEach(entry => {
+                                    getUniqueFacultyAndAssistantNames(entry).forEach(name => {
+                                      if (name && !instructors.includes(name)) instructors.push(name);
+                                    });
+                                  });
                                 const instructorName = instructors.length > 0 ? instructors.join(' / ') : 'TBD';
 
                                 return (
@@ -4965,22 +5025,27 @@ const GenerateTimetable = () => {
                                         </span>
                                       )}
                                       {(batchName !== 'Full Class' || isManualLabAssistant1Subject(sub)) && (() => {
+                                        const rawSavedAssts = Array.isArray(batchTiming.labAssistants) ? batchTiming.labAssistants : [];
+                                        const nonEmptyAsstsCount = rawSavedAssts.filter(Boolean).length;
+                                        const assistantCount = Math.max(
+                                          1,
+                                          Math.min(5, Number(batchTiming.labAssistantCount) || Math.max(2, nonEmptyAsstsCount))
+                                        );
+                                        const normalizedAssistants = Array.from({ length: assistantCount }, (_, idx) => rawSavedAssts[idx] || '');
+
                                         const renderAssistantTrigger = (roleIndex, badgeText) => {
-                                          const selectedAsst1Id = batchTiming.labAssistants?.[0] || '';
-                                          const selectedAsst2Id = batchTiming.labAssistants?.[1] || '';
-                                          const selectedId = roleIndex === 1 ? selectedAsst1Id : selectedAsst2Id;
+                                          const selectedId = normalizedAssistants[roleIndex - 1] || '';
                                           const asstOptions = getLabAssistantOptions(
                                             roleIndex,
                                             div.name,
                                             sub._id,
-                                            selectedAsst1Id || null,
-                                            selectedAsst2Id || null
+                                            normalizedAssistants
                                           );
                                           const selectedOpt = asstOptions.find(o => o.value === selectedId) || null;
                                           const selectedFac = selectedId ? faculties.find(f => f._id === selectedId) : null;
                                           const displayName = selectedOpt?.name || selectedFac?.name || '';
                                           return (
-                                            <div className="block text-[9px] font-semibold text-gray-500">
+                                            <div key={`asst-${roleIndex}`} className="block text-[9px] font-semibold text-gray-500">
                                               <div className="flex items-center gap-1">
                                                 <span>Lab Assistant {roleIndex}</span>
                                                 <span className="text-[8px] bg-purple-50 text-purple-600 px-1 rounded border border-purple-200 font-semibold">{badgeText}</span>
@@ -4999,9 +5064,8 @@ const GenerateTimetable = () => {
                                                       batchName: pairInfo ? pairInfo.pairLabel : batchName,
                                                       targetBatchKey: batchName,
                                                       slotIndex,
-                                                      labAsst1Id: selectedAsst1Id || null,
-                                                      labAsst2Id: selectedAsst2Id || null,
-                                                      currentAssistants: [...(batchTiming.labAssistants || ['', ''])]
+                                                      assistantCount,
+                                                      currentAssistants: [...normalizedAssistants]
                                                     });
                                                   }}
                                                   className={`flex-1 min-w-0 min-h-[28px] px-2 py-1 rounded border text-left text-[10px] flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
@@ -5020,7 +5084,7 @@ const GenerateTimetable = () => {
                                                   <button
                                                     type="button"
                                                     onClick={() => {
-                                                      const assistants = [...(batchTiming.labAssistants || ['', ''])];
+                                                      const assistants = [...normalizedAssistants];
                                                       assistants[roleIndex - 1] = '';
                                                       handleFixedTimingChange(div.name, sub._id, slotIndex, 'labAssistants', assistants, batchName);
                                                     }}
@@ -5037,6 +5101,20 @@ const GenerateTimetable = () => {
 
                                         return (
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+                                          <label className="block text-[9px] font-semibold text-gray-500 sm:col-span-2">
+                                            <span>Number of Lab Assistants</span>
+                                            <select
+                                              className="mt-0.5 w-full p-1.5 bg-gray-50 border border-purple-200 rounded text-[10px] font-bold outline-none focus:border-purple-500 text-gray-800"
+                                              value={assistantCount}
+                                              onChange={e => handleLabAssistantCountChange(div.name, sub._id, slotIndex, e.target.value, batchName)}
+                                            >
+                                              {[1, 2, 3, 4, 5].map(num => (
+                                                <option key={num} value={num}>
+                                                  {num} {num === 1 ? 'Lab Assistant' : 'Lab Assistants'}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          </label>
                                           {/* Lab Assistant 1 - same modal selector for standalone labs/projects, auto from theory faculty otherwise */}
                                           {isManualLabAssistant1Subject(sub) ? (
                                             renderAssistantTrigger(1, 'Manual')
@@ -5056,8 +5134,11 @@ const GenerateTimetable = () => {
                                               })()}
                                             </label>
                                           )}
-                                          {/* Lab Assistant 2 - clean modal selector preserving experience-based ordering */}
-                                          {renderAssistantTrigger(2, 'Ranked')}
+                                          {/* Dynamically render Lab Assistant 2, 3, 4, 5 based on selected Number of Lab Assistants */}
+                                          {Array.from({ length: Math.max(0, assistantCount - 1) }, (_, idx) => {
+                                            const roleNum = idx + 2;
+                                            return renderAssistantTrigger(roleNum, roleNum === 2 ? 'Ranked' : 'Additional');
+                                          })}
                                           {entryMode === 'static' ? (
                                             <label className="block text-[9px] font-semibold text-gray-500">
                                               Lab Room
