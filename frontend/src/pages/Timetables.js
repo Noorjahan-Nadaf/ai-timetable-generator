@@ -143,8 +143,8 @@ const Timetables = () => {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="space-y-6 print:space-y-0">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 print:hidden">
         <div>
           <h1 className="text-2xl font-bold text-gray-800">Academic Timetables</h1>
           <p className="text-sm text-gray-500">View and manage saved timetables from MongoDB for all divisions</p>

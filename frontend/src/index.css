@@ -40,16 +40,24 @@ body {
   background-color: rgba(99, 102, 241, 0.6);
 }
 
-/* Print Overrides */
+/* Print Overrides: Single Landscape Page Timetable + Course Details, Maximum Readability & No Browser Headers/Footers */
 @media print {
   @page {
     size: A3 landscape;
-    margin: 6mm;
+    margin: 0mm !important;
   }
-  
+
+  html,
   body {
-    background-color: #fff !important;
-    color: #000 !important;
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   /* Force elements to display full width without horizontal clipping or scrollbars */
@@ -57,6 +65,7 @@ body {
     overflow-x: visible !important;
     overflow: visible !important;
     display: block !important;
+    width: 100% !important;
   }
 
   /* Hide print scrollbar tracks entirely */
@@ -64,52 +73,25 @@ body {
     display: none !important;
   }
 
-  /* Shrink timetable cells and text sizes so it fits perfectly on A4 landscape */
-  table {
-    width: 100% !important;
-    font-size: 11px !important;
-    border-collapse: collapse !important;
-  }
-
-  /* Specific fixed layout for the Timetable grid to avoid squeezing columns */
-  table.timetable-grid-table {
-    table-layout: fixed !important;
-    font-size: 9px !important;
-  }
-  
-  th, td {
-    padding: 4px !important;
-    word-break: break-word !important;
-    overflow-wrap: break-word !important;
-  }
-
-  /* Target first column (Days) to prevent ugly vertical letter stacking */
-  table.timetable-grid-table th:first-child,
-  table.timetable-grid-table td:first-child {
-    width: 60px !important;
-    min-width: 60px !important;
-    max-width: 60px !important;
-    white-space: nowrap !important;
-  }
-
-  /* Target rowspan column (Breaks) to be appropriately sized */
-  table.timetable-grid-table td[rowspan] {
-    width: 35px !important;
-    min-width: 35px !important;
-    max-width: 35px !important;
-    padding: 2px !important;
-  }
-
-  th, td {
-    min-width: 0 !important;
-  }
-
-  /* Keep complete timetable grid AND Course Details together on one A3 landscape page */
+  /* Keep heading, complete timetable grid, faculty/room details, and Course Details on 1 single landscape page */
   .pdf-single-page {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 6mm 8mm !important;
+    box-sizing: border-box !important;
+    gap: 8px !important;
+    zoom: 1;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
     page-break-after: always !important;
     break-after: page !important;
+  }
+
+  .pdf-single-page.pdf-dense-fit {
+    padding: 4.5mm 7mm !important;
+    gap: 5px !important;
+    zoom: 0.92;
   }
 
   .pdf-single-page:last-child {
@@ -118,26 +100,104 @@ body {
   }
 
   .pdf-grid-section {
+    gap: 6px !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
+  }
+
+  .pdf-header-banner,
+  [data-pdf-header] {
+    padding: 7px 12px !important;
+    margin-bottom: 4px !important;
+    gap: 8px !important;
+    border-radius: 8px !important;
+  }
+
+  table {
+    width: 100% !important;
+    font-size: 11px !important;
+    border-collapse: collapse !important;
+  }
+
+  table.timetable-grid-table {
+    width: 100% !important;
+    min-width: 0 !important;
+    table-layout: fixed !important;
+    font-size: 11px !important;
+  }
+
+  table.timetable-grid-table thead th {
+    padding: 5px 4px !important;
+    font-size: 10.5px !important;
+    line-height: 1.2 !important;
+  }
+
+  table.timetable-grid-table tbody tr {
+    height: auto !important;
+  }
+
+  table.timetable-grid-table tbody td {
+    padding: 4px 5px !important;
+    font-size: 11px !important;
+    line-height: 1.22 !important;
+    vertical-align: middle !important;
+    word-break: break-word !important;
+    overflow-wrap: break-word !important;
+    min-width: 0 !important;
+  }
+
+  table.timetable-grid-table tbody td * {
+    line-height: 1.2 !important;
+  }
+
+  /* Day & division info column */
+  table.timetable-grid-table th:first-child,
+  table.timetable-grid-table td:first-child {
+    width: 96px !important;
+    min-width: 96px !important;
+    max-width: 96px !important;
+    white-space: normal !important;
+    padding: 4px 5px !important;
+    font-size: 10.5px !important;
+  }
+
+  /* Narrow break columns in both header & body so class/lab columns maximize width */
+  table.timetable-grid-table th.pdf-break-col,
+  table.timetable-grid-table td.pdf-break-col,
+  table.timetable-grid-table td[rowspan] {
+    width: 32px !important;
+    min-width: 32px !important;
+    max-width: 32px !important;
+    padding: 3px 2px !important;
+    font-size: 9px !important;
+    letter-spacing: 0.1em !important;
+  }
+
+  .pdf-lab-card {
+    padding: 3px 5px !important;
+    border-radius: 5px !important;
   }
 
   .pdf-courses-section {
+    margin-top: 6px !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
   }
 
-  table.timetable-grid-table th,
-  table.timetable-grid-table td {
-    padding: 3px 4px !important;
-    font-size: 9px !important;
-    line-height: 1.15 !important;
+  .pdf-courses-section table {
+    width: 100% !important;
+    font-size: 10.5px !important;
   }
 
   .pdf-courses-section th,
   .pdf-courses-section td {
-    padding: 3px 5px !important;
-    font-size: 9.5px !important;
-    line-height: 1.15 !important;
+    padding: 4px 7px !important;
+    font-size: 10.5px !important;
+    line-height: 1.22 !important;
+    word-break: break-word !important;
+    overflow-wrap: break-word !important;
   }
 }

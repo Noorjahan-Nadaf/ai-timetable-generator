@@ -110,6 +110,7 @@ const TimetableGrid = ({
     ...s,
     instructors: Array.from(s.instructors).join(' / ')
   }));
+  const isDenseForPrint = uniqueSubjects.length >= 12 || (schedule || []).filter((s) => isLabSession(s)).length >= 10;
 
   const skipSlots = {
     Monday: 0, Tuesday: 0, Wednesday: 0, Thursday: 0, Friday: 0, Saturday: 0
@@ -242,7 +243,7 @@ const TimetableGrid = ({
   };
 
   return (
-    <div className="flex flex-col gap-4 pdf-single-page print:gap-2">
+    <div className={`flex flex-col gap-4 pdf-single-page print:gap-2 ${isDenseForPrint ? 'pdf-dense-fit' : ''}`}>
       <div className="pdf-grid-section flex flex-col gap-4 print:gap-2">
       {isEditing && (
         <div className="print:hidden space-y-2">
@@ -281,7 +282,7 @@ const TimetableGrid = ({
         </div>
       )}
       {timetable && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-50/90 via-purple-50/50 to-white p-3.5 rounded-xl border border-indigo-100 shadow-2xs">
+        <div className="pdf-header-banner flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-50/90 via-purple-50/50 to-white p-3.5 rounded-xl border border-indigo-100 shadow-2xs print:p-2 print:gap-2 print:rounded-lg">
           {/* Left Corner Division, Student Count & Room */}
           <div className="flex items-center gap-2.5 flex-wrap">
             <span className="bg-gradient-to-r from-indigo-700 to-indigo-900 text-white font-extrabold text-xs px-3 py-1 rounded-lg shadow-2xs">
@@ -337,19 +338,22 @@ const TimetableGrid = ({
                   <span className="text-[9px] font-bold text-gray-500 uppercase">Day \ Time</span>
                 </div>
               </th>
-              {gridSlots.map((slot, i) => (
-                <th key={i} className="border border-gray-400 p-2 min-w-[120px] font-semibold text-center">
+              {gridSlots.map((slot, i) => {
+                const isBreakCol = slot.type === 'short_break' || slot.type === 'lunch_break';
+                return (
+                <th key={i} className={`border border-gray-400 p-2 font-semibold text-center ${isBreakCol ? 'pdf-break-col w-10 min-w-0' : 'min-w-[120px] print:min-w-0'}`}>
                   <div className="flex flex-col">
                     <span>{formatTime(slot.start)} to</span>
                     <span>{formatTime(slot.end)}</span>
                   </div>
                 </th>
-              ))}
+                );
+              })}
             </tr>
           </thead>
           <tbody>
             {days.map((day, dayIndex) => (
-              <tr key={day} className="h-20 hover:bg-gray-50 transition-colors">
+              <tr key={day} className="h-20 hover:bg-gray-50 transition-colors print:h-auto">
                 <td className="border border-gray-400 p-2 font-bold text-center bg-gray-50">
                   {day.substring(0, 3)}
                 </td>
@@ -361,7 +365,7 @@ const TimetableGrid = ({
                         <td 
                           key={slotIndex} 
                           rowSpan={days.length} 
-                          className="border border-gray-400 bg-gray-100 text-center text-gray-700 font-bold w-12 tracking-[0.2em]"
+                          className="pdf-break-col border border-gray-400 bg-gray-100 text-center text-gray-700 font-bold w-12 tracking-[0.2em]"
                         >
                           <div className="flex items-center justify-center h-full">
                             <span style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }}>
@@ -459,9 +463,9 @@ const TimetableGrid = ({
                             )}
                           </div>
                         )}
-                        <div className="flex flex-col items-center justify-center gap-1.5 text-xs p-1">
+                        <div className="flex flex-col items-center justify-center gap-1.5 text-xs p-1 print:gap-1 print:p-0.5 print:text-[11px]">
                           {isLabGroup ? (
-                            <div className="flex flex-col gap-1.5 w-full">
+                            <div className="flex flex-col gap-1.5 w-full print:gap-1">
                               {sessions.map((s, sIdx) => {
                                 const code = s.subject?.subjectCode || s.subject?.subjectName || '';
                                 const bName = s.batch?.batchName;
@@ -472,22 +476,22 @@ const TimetableGrid = ({
                                 return (
                                   <div
                                     key={sIdx}
-                                    className="bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs transition-all"
+                                    className="pdf-lab-card bg-indigo-50/80 border border-indigo-100 rounded-lg p-1.5 flex flex-col items-center shadow-2xs transition-all print:p-1 print:rounded"
                                   >
-                                    <div className="font-extrabold text-indigo-900 flex items-center gap-1">
+                                    <div className="font-extrabold text-indigo-900 flex items-center gap-1 flex-wrap justify-center print:text-[10.5px]">
                                       <span>{s.subject?.subjectName || code}</span>
-                                      {s.subject?.subjectCode && <span className="font-mono text-[10px]">{s.subject.subjectCode}</span>}
-                                      {bName && <span className="bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded font-black">{bName}</span>}
+                                      {s.subject?.subjectCode && <span className="font-mono text-[10px] print:text-[9.5px]">{s.subject.subjectCode}</span>}
+                                      {bName && <span className="bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded font-black print:text-[9.5px] print:px-1.5 print:py-0">{bName}</span>}
                                     </div>
                                     {s.startTime && s.endTime && (
-                                      <span className="text-[10px] font-semibold text-gray-600">
+                                      <span className="text-[10px] font-semibold text-gray-600 print:text-[9.5px]">
                                         {formatTime(s.startTime)} – {formatTime(s.endTime)}
                                       </span>
                                     )}
-                                    <span className="text-[11px] text-gray-700 font-semibold mt-0.5">
+                                    <span className="text-[11px] text-gray-700 font-semibold mt-0.5 print:text-[10px] print:mt-0">
                                       📍 {roomName}
                                     </span>
-                                    <span className="text-[10px] text-indigo-700 font-bold italic text-center">
+                                    <span className="text-[10px] text-indigo-700 font-bold italic text-center print:text-[10px]">
                                       👨‍🏫 {facList}
                                     </span>
                                   </div>
@@ -497,20 +501,20 @@ const TimetableGrid = ({
                           ) : (
                             sessions.map((s, idx) => (
                               <React.Fragment key={idx}>
-                                <span className="font-bold text-gray-800 text-sm">
+                                <span className="font-bold text-gray-800 text-sm print:text-[12.5px]">
                                   {s.subject?.subjectCode || s.subject?.subjectName}
                                 </span>
                                 {s.room && s.room.roomNumber && (
-                                  <span className="text-gray-600 font-semibold">
+                                  <span className="text-gray-600 font-semibold print:text-[10.5px]">
                                     (R N {s.room.roomNumber.replace('R', '')})
                                   </span>
                                 )}
                                 {s.faculty && (Array.isArray(s.faculty) ? s.faculty.map(f => f?.name).join(', ') : s.faculty.name) && (
-                                  <span className="text-gray-500 italic mt-0.5">
+                                  <span className="text-gray-500 italic mt-0.5 print:text-[10.5px] print:mt-0">
                                     {Array.isArray(s.faculty) ? s.faculty.map(f => f?.name).join(', ') : s.faculty.name}
                                   </span>
                                 )}
-                                {idx < sessions.length - 1 && <span className="text-gray-400 my-1 border-b border-gray-300 w-full block"></span>}
+                                {idx < sessions.length - 1 && <span className="text-gray-400 my-1 border-b border-gray-300 w-full block print:my-0.5"></span>}
                               </React.Fragment>
                             ))
                           )}

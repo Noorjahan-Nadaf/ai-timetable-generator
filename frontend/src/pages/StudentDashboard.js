@@ -82,7 +82,7 @@ const StudentDashboard = () => {
   };
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 pb-10">
+    <div className="max-w-6xl mx-auto space-y-6 pb-10 print:max-w-full print:space-y-0 print:pb-0">
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-3xl shadow-sm border border-gray-100 print:hidden">
         <div>

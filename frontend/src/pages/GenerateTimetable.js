@@ -2208,7 +2208,7 @@ const GenerateTimetable = () => {
     stage.style.position = 'fixed';
     stage.style.left = '0';
     stage.style.top = '0';
-    stage.style.width = '1400px';
+    stage.style.width = '1260px';
     stage.style.background = '#ffffff';
     stage.style.zIndex = '99998';
     stage.style.pointerEvents = 'none';
@@ -2221,9 +2221,9 @@ const GenerateTimetable = () => {
 
       const prepareDivisionClone = (node) => {
         const clone = node.cloneNode(true);
-        clone.style.width = '1368px';
+        clone.style.width = '1228px';
         clone.style.background = '#ffffff';
-        clone.style.padding = '12px 16px';
+        clone.style.padding = '10px 14px';
         clone.style.margin = '0';
         clone.style.border = 'none';
         clone.style.boxShadow = 'none';
@@ -2239,24 +2239,24 @@ const GenerateTimetable = () => {
           tbl.style.tableLayout = 'auto';
         });
 
-        // Optimize spacing and table cell dimensions so timetable grid + Course Details stay readable on 1 single landscape A3 page
+        // Optimize spacing and table cell dimensions so timetable grid + Course Details stay large and crisp on 1 landscape A3 page
         const headerEl = clone.querySelector('[data-pdf-header]');
         if (headerEl) {
-          headerEl.style.marginBottom = '10px';
-          headerEl.style.paddingBottom = '8px';
+          headerEl.style.marginBottom = '8px';
+          headerEl.style.paddingBottom = '6px';
         }
         const coursesEl = clone.querySelector('[data-pdf-courses-page]');
         if (coursesEl) {
-          coursesEl.style.marginTop = '12px';
-          coursesEl.style.paddingTop = '10px';
+          coursesEl.style.marginTop = '10px';
+          coursesEl.style.paddingTop = '8px';
           const courseHeading = coursesEl.querySelector('h3');
           if (courseHeading) {
-            courseHeading.style.marginBottom = '6px';
+            courseHeading.style.marginBottom = '5px';
             courseHeading.style.fontSize = '13px';
           }
           coursesEl.querySelectorAll('th, td').forEach(cell => {
-            cell.style.padding = '4px 6px';
-            cell.style.fontSize = '10.5px';
+            cell.style.padding = '4px 7px';
+            cell.style.fontSize = '11px';
             cell.style.lineHeight = '1.25';
           });
         }
@@ -2264,7 +2264,13 @@ const GenerateTimetable = () => {
         if (gridEl) {
           gridEl.querySelectorAll('th, td').forEach(cell => {
             cell.style.padding = '4px 5px';
-            cell.style.lineHeight = '1.2';
+            cell.style.lineHeight = '1.22';
+          });
+          gridEl.querySelectorAll('.pdf-break-col, td[rowspan]').forEach(cell => {
+            cell.style.width = '30px';
+            cell.style.minWidth = '30px';
+            cell.style.maxWidth = '30px';
+            cell.style.padding = '2px';
           });
         }
 
@@ -2274,7 +2280,7 @@ const GenerateTimetable = () => {
       const pdfDoc = new jsPDF({ unit: 'in', format: 'a3', orientation: 'landscape' });
       const pageW = pdfDoc.internal.pageSize.getWidth();
       const pageH = pdfDoc.internal.pageSize.getHeight();
-      const margin = 0.2;
+      const margin = 0.14;
       const maxW = pageW - margin * 2;
       const maxH = pageH - margin * 2;
 
@@ -2285,7 +2291,7 @@ const GenerateTimetable = () => {
 
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
-        const captureW = Math.max(clone.scrollWidth, clone.offsetWidth, 1368);
+        const captureW = Math.max(clone.scrollWidth, clone.offsetWidth, 1228);
         const captureH = Math.max(clone.scrollHeight, clone.offsetHeight, 300);
 
         const canvas = await html2canvas(clone, {
@@ -3171,7 +3177,7 @@ const GenerateTimetable = () => {
       })()}
 
       {/* Header */}
-      <div className="flex items-center justify-between bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+      <div className="flex items-center justify-between bg-white p-6 rounded-2xl shadow-sm border border-gray-100 print:hidden">
         <div>
           <h1 className="text-3xl font-extrabold text-gray-800 flex items-center tracking-tight">
             <FiCpu className="mr-3 text-indigo-600" /> AI Generator
@@ -3203,9 +3209,9 @@ const GenerateTimetable = () => {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 print:block">
         {/* Left Col: Config & Subjects */}
-        <div className="lg:col-span-4 space-y-6">
+        <div className="lg:col-span-4 space-y-6 print:hidden">
           <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
             <h3 className="text-sm font-bold text-gray-400 uppercase mb-4 flex items-center tracking-wider">
               <FiSettings className="mr-2 text-indigo-500" /> Setup & Cycle Control
@@ -3918,7 +3924,7 @@ const GenerateTimetable = () => {
         </div>
 
         {/* Middle/Right Col: Faculty Mapping & Results */}
-        <div className="lg:col-span-8 space-y-6">
+        <div className="lg:col-span-8 space-y-6 print:w-full print:space-y-0">
           {loading ? (
             <div className="bg-white p-16 rounded-3xl shadow-lg border border-gray-100 text-center relative overflow-hidden">
               <div className="absolute top-0 left-0 w-full h-1 bg-gray-100">
@@ -3934,8 +3940,8 @@ const GenerateTimetable = () => {
               </p>
             </div>
           ) : result ? (
-             <div id="engine-processing-results" className="space-y-6 animate-slide-up">
-              <div className="bg-green-50 border border-green-200 p-6 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+             <div id="engine-processing-results" className="space-y-6 animate-slide-up print:space-y-0">
+              <div className="bg-green-50 border border-green-200 p-6 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 print:hidden">
                 <div>
                   <h3 className="text-xl font-bold text-green-800 flex items-center">
                     <FiCheckCircle className="mr-2" /> Timetable Generated Successfully
@@ -4006,7 +4012,7 @@ const GenerateTimetable = () => {
               </div>
 
               {isPreviewEditing && (
-                <div className="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+                <div className="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2 shadow-2xs print:hidden">
                   <div className="flex items-center gap-2">
                     <FiMove className="text-amber-700 shrink-0" />
                     <span>
@@ -4054,7 +4060,7 @@ const GenerateTimetable = () => {
               )}
 
               {/* View Selection: Division View Only */}
-              <div className="flex bg-gray-100 p-1.5 rounded-xl border border-gray-200">
+              <div className="flex bg-gray-100 p-1.5 rounded-xl border border-gray-200 print:hidden">
                 <button 
                   type="button"
                   onClick={() => setActiveTab('division')}
@@ -4066,7 +4072,7 @@ const GenerateTimetable = () => {
 
               {/* Semester Selector Bar for Preview */}
               {genMode === 'grouped' && (
-                <div className="bg-white p-4 rounded-xl border border-indigo-100 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3">
+                <div className="bg-white p-4 rounded-xl border border-indigo-100 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3 print:hidden">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-black text-indigo-900 uppercase tracking-wider">Select Semester Timetable:</span>
                     <div className="flex gap-2">
@@ -4102,7 +4108,7 @@ const GenerateTimetable = () => {
                 if (!currentMatrix) return null;
 
                 return (
-                  <div id="timetable-preview-container" className="space-y-8">
+                  <div id="timetable-preview-container" className="space-y-8 print:space-y-0">
                     {Object.keys(currentMatrix).map(divId => {
                   const division = currentMatrix[divId];
                   const semDivs = allDivisions[previewSemester] || divisions;
@@ -4192,16 +4198,16 @@ const GenerateTimetable = () => {
                                     <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>8:00 to</span><span>9:00 AM</span></div></th>
                                   )}
                                   <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>9:00 to</span><span>10:00 AM</span></div></th>
-                                  <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>10:00 AM</span><span>10:30 AM</span></div></th>
+                                  <th className="pdf-break-col border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>10:00 AM</span><span>10:30 AM</span></div></th>
                                   <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>10:30 to</span><span>11:30 AM</span></div></th>
                                   <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>11:30 to</span><span>12:30 PM</span></div></th>
                                   {divHas1230 ? (
                                     <>
                                       <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>12:30 to</span><span>1:30 PM</span></div></th>
-                                      <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>1:30 to</span><span>2:30 PM</span></div></th>
+                                      <th className="pdf-break-col border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>1:30 to</span><span>2:30 PM</span></div></th>
                                     </>
                                   ) : (
-                                    <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>12:30 to</span><span>2:30 PM</span></div></th>
+                                    <th className="pdf-break-col border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>12:30 to</span><span>2:30 PM</span></div></th>
                                   )}
                                   <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>2:30 to</span><span>3:30 PM</span></div></th>
                                   <th className="border border-gray-400 p-2 bg-white font-bold text-center"><div className="flex flex-col"><span>3:30 to</span><span>4:30 PM</span></div></th>
@@ -4233,7 +4239,7 @@ const GenerateTimetable = () => {
                                   {daySlots.map((slot, index) => {
                                     if (slot.type === 'break') {
                                       if (dayIndex === 0) {
-                                        return <td key={index} rowSpan="6" className="border border-gray-400 bg-white text-center text-[10px] font-bold tracking-[0.2em]" style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }}>{slot.label}</td>;
+                                        return <td key={index} rowSpan="6" className="pdf-break-col border border-gray-400 bg-white text-center text-[10px] font-bold tracking-[0.2em]" style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }}>{slot.label}</td>;
                                       }
                                       return null;
                                     }
@@ -4434,19 +4440,19 @@ const GenerateTimetable = () => {
                                           </div>
                                         )}
                                         {isLab && cell.subject?.subjectName && (
-                                          <div className="font-semibold text-[10px] text-gray-700">{cell.subject.subjectName}</div>
+                                          <div className="font-semibold text-[10px] text-gray-700 print:text-[10.5px]">{cell.subject.subjectName}</div>
                                         )}
-                                        <div className="font-bold text-[11px] text-gray-800">
+                                        <div className="font-bold text-[11px] text-gray-800 print:text-[12px]">
                                           {isLab ? labBatchLabel : (cell.subject?.subjectCode || '')}
                                           {roomString ? ` (${isLab ? roomString : `R N ${roomString}`})` : ''}
                                         </div>
                                         {isLab && cell.pairLabel && (
-                                          <div className="text-[9px] font-bold text-indigo-700">Batches: {cell.pairLabel}</div>
+                                          <div className="text-[9px] font-bold text-indigo-700 print:text-[9.5px]">Batches: {cell.pairLabel}</div>
                                         )}
                                         {isLab && cell.startTime && cell.endTime && (
-                                          <div className="text-[9px] font-semibold text-gray-600">{cell.startTime}–{cell.endTime}</div>
+                                          <div className="text-[9px] font-semibold text-gray-600 print:text-[9.5px]">{cell.startTime}–{cell.endTime}</div>
                                         )}
-                                        <div className="text-[10px] text-gray-600 mt-1">{facNames}</div>
+                                        <div className="text-[10px] text-gray-600 mt-1 print:text-[10.5px] print:mt-0.5">{facNames}</div>
                                       </td>
                                     );
                                   })}
